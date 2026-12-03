@@ -21,6 +21,8 @@ CMakeFiles/
 release/
 sz_dump.txt
 sz_dump_report.json
+sz_sdk.hpp
+sz_collect_cache.txt
 sz_strings.txt
 jvm_layout_cache.json
 

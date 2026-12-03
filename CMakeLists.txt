@@ -40,6 +40,12 @@ add_executable(sz_dumper
     src/jvm/JvmRuntime.cpp
     src/resolver/StalzoneResolver.hpp
     src/resolver/StalzoneResolver.cpp
+    src/resolver/StaticAnalyzer.hpp
+    src/resolver/StaticAnalyzer.cpp
+    src/resolver/SdkResolvers.hpp
+    src/resolver/SdkResolvers.cpp
+    src/resolver/SdkExporter.hpp
+    src/resolver/SdkExporter.cpp
 )
 
 target_include_directories(sz_dumper PRIVATE

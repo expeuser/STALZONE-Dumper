@@ -1,0 +1,959 @@
+#include "resolver/StaticAnalyzer.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <utility>
+
+namespace szd {
+
+namespace {
+
+[[nodiscard]] std::uint16_t ReadBe16(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint16_t>((static_cast<std::uint16_t>(p[0]) << 8) | p[1]);
+}
+
+[[nodiscard]] std::int16_t ReadBeS16(const std::uint8_t* p) noexcept {
+    return static_cast<std::int16_t>(ReadBe16(p));
+}
+
+[[nodiscard]] std::int32_t ReadBeS32(const std::uint8_t* p) noexcept {
+    const std::uint32_t u = (static_cast<std::uint32_t>(p[0]) << 24) |
+                            (static_cast<std::uint32_t>(p[1]) << 16) |
+                            (static_cast<std::uint32_t>(p[2]) << 8) |
+                            static_cast<std::uint32_t>(p[3]);
+    return static_cast<std::int32_t>(u);
+}
+
+[[nodiscard]] std::uint16_t ReadLe16(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint16_t>(p[0] | (static_cast<std::uint16_t>(p[1]) << 8));
+}
+
+[[nodiscard]] bool IsTerminalStdOp(std::uint8_t stdOp) noexcept {
+    return (stdOp >= 0xACU && stdOp <= 0xB1U) || stdOp == 0xBFU ||
+           stdOp == 0xA7U || stdOp == 0xC8U || stdOp == 0xAAU || stdOp == 0xABU;
+}
+
+[[nodiscard]] bool IsBranchStdOp(std::uint8_t stdOp) noexcept {
+    return (stdOp >= 0x99U && stdOp <= 0xA8U) || stdOp == 0xC6U || stdOp == 0xC7U ||
+           stdOp == 0xC8U || stdOp == 0xC9U;
+}
+
+[[nodiscard]] bool IsRefStdOp(std::uint8_t stdOp) noexcept {
+    return (stdOp >= 0xB2U && stdOp <= 0xB9U) ||
+           stdOp == 0xBBU || stdOp == 0xBDU || stdOp == 0xC0U || stdOp == 0xC1U;
+}
+
+void PushAluConstOrBin(std::vector<DecodedInsn>& out, std::uint32_t pc, std::uint8_t rawOp,
+                       std::uint8_t stdOp, std::int64_t lval, bool isConst = false) {
+    DecodedInsn d{};
+    d.pc = pc;
+    d.rawOp = rawOp;
+    d.stdOp = stdOp;
+    d.length = 2;
+    d.longVal = lval;
+    d.intVal = static_cast<std::int32_t>(lval);
+    d.isNumericConst = isConst;
+    out.push_back(std::move(d));
+}
+
+} // namespace
+
+double StaticCoordCodecProgram::Eval(double rawVal, std::uint64_t key) const noexcept {
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &rawVal, sizeof(bits));
+    bits ^= key;
+    for (const auto& s : steps) {
+        switch (s.kind) {
+        case CodecAluStep::Kind::Add: bits += s.imm; break;
+        case CodecAluStep::Kind::Sub: bits -= s.imm; break;
+        case CodecAluStep::Kind::Xor: bits ^= s.imm; break;
+        case CodecAluStep::Kind::Rol: bits = std::rotl(bits, static_cast<int>(s.rot & 63U)); break;
+        case CodecAluStep::Kind::Ror: bits = std::rotr(bits, static_cast<int>(s.rot & 63U)); break;
+        }
+    }
+    double out = 0.0;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+std::string ReturnDescriptorOf(std::string_view methodDesc) {
+    const auto pos = methodDesc.find(')');
+    if (pos == std::string_view::npos || pos + 1 >= methodDesc.size()) return {};
+    return std::string(methodDesc.substr(pos + 1));
+}
+
+std::vector<std::string> ArgDescriptorsOf(std::string_view methodDesc) {
+    std::vector<std::string> args;
+    if (methodDesc.size() < 2 || methodDesc.front() != '(') return args;
+    std::size_t i = 1;
+    while (i < methodDesc.size() && methodDesc[i] != ')') {
+        const std::size_t start = i;
+        while (i < methodDesc.size() && methodDesc[i] == '[') ++i;
+        if (i >= methodDesc.size()) break;
+        if (methodDesc[i] == 'L') {
+            const auto semi = methodDesc.find(';', i);
+            if (semi == std::string_view::npos) break;
+            i = semi + 1;
+        } else {
+            ++i;
+        }
+        args.emplace_back(methodDesc.substr(start, i - start));
+    }
+    return args;
+}
+
+std::string DescriptorInternalName(std::string_view objDesc) {
+    if (objDesc.size() >= 3 && objDesc.front() == 'L' && objDesc.back() == ';') {
+        return std::string(objDesc.substr(1, objDesc.size() - 2));
+    }
+    return {};
+}
+
+bool BytecodeDecoder::Calibrate(JvmRuntime& jvm) {
+    table_.fill(OpEntry{ 0, 0, false });
+    branchMap_.fill(0);
+    switchMap_.fill(0);
+    wideAllowed_.fill(false);
+
+    auto setOp = [&](std::uint8_t raw, std::uint8_t w, std::uint8_t stdOp) {
+        table_[raw] = OpEntry{ w, stdOp, true };
+    };
+
+    // Observed STALZONE HotSpot bytecode permutation (verified below against live JDK methods + cpCache!)
+    struct Rule { std::uint8_t raw; std::uint8_t w; std::uint8_t stdOp; };
+    static constexpr Rule kRules[] = {
+        { 0x05, 1, 0x00 }, { 0x1A, 1, 0x00 }, { 0x20, 1, 0x00 }, { 0x44, 1, 0x00 }, { 0x6D, 1, 0x00 }, { 0x64, 4, 0x00 },
+        { 0x46, 5, 0x01 }, { 0xC5, 3, 0x02 }, { 0x0E, 5, 0x03 }, { 0x68, 3, 0x04 }, { 0xA6, 5, 0x05 }, { 0x73, 4, 0x06 },
+        { 0x5F, 3, 0x07 }, { 0x03, 3, 0x08 }, { 0x18, 4, 0x09 }, { 0x45, 5, 0x0A }, { 0x2E, 3, 0x0B }, { 0xCD, 4, 0x0C },
+        { 0x6A, 3, 0x0D }, { 0x7F, 3, 0x0E }, { 0xB0, 4, 0x0F },
+        { 0x34, 2, 0x10 }, { 0xBE, 3, 0x11 }, { 0x28, 2, 0x12 }, { 0x9C, 3, 0x13 }, { 0x2F, 3, 0x14 },
+        { 0x8E, 2, 0x15 }, { 0xDB, 2, 0x15 }, { 0xEB, 2, 0x15 }, { 0xF8, 2, 0x15 },
+        { 0x55, 2, 0x16 }, { 0x8C, 2, 0x17 }, { 0xC1, 2, 0x18 }, { 0xA7, 2, 0x19 },
+        { 0x6B, 5, 0x1A }, { 0x62, 4, 0x1B }, { 0x33, 4, 0x1C }, { 0xA9, 4, 0x1D },
+        { 0x53, 3, 0x1E }, { 0x7B, 3, 0x1F }, { 0xCC, 4, 0x20 }, { 0x0A, 5, 0x21 },
+        { 0x97, 4, 0x22 }, { 0x17, 4, 0x23 }, { 0x88, 3, 0x24 }, { 0x89, 3, 0x25 },
+        { 0x66, 5, 0x26 }, { 0x3E, 3, 0x27 }, { 0x9A, 5, 0x28 }, { 0x49, 4, 0x29 },
+        { 0x38, 1, 0x2A }, { 0xDC, 1, 0x2A }, { 0xE8, 1, 0x2A }, { 0xA4, 3, 0x2B }, { 0x61, 3, 0x2C }, { 0x4E, 4, 0x2D },
+        { 0x58, 5, 0x2E }, { 0x78, 3, 0x2F }, { 0x13, 5, 0x30 }, { 0x9F, 3, 0x31 }, { 0xC3, 4, 0x32 }, { 0x1E, 3, 0x33 },
+        { 0x67, 1, 0x34 }, { 0x09, 3, 0x35 },
+        { 0x3A, 2, 0x36 }, { 0x3D, 2, 0x37 }, { 0x5B, 2, 0x38 }, { 0xD1, 2, 0x39 }, { 0x90, 2, 0x3A },
+        { 0x14, 4, 0x3B }, { 0x19, 3, 0x3C }, { 0x83, 3, 0x3D }, { 0x4B, 4, 0x3E },
+        { 0xB4, 5, 0x3F }, { 0xA5, 3, 0x40 }, { 0x57, 3, 0x41 }, { 0x8F, 4, 0x42 },
+        { 0x98, 3, 0x43 }, { 0x41, 4, 0x44 }, { 0xC6, 5, 0x45 }, { 0xBB, 4, 0x46 },
+        { 0xB6, 4, 0x47 }, { 0x91, 4, 0x48 }, { 0x56, 5, 0x49 }, { 0xAA, 4, 0x4A },
+        { 0x74, 3, 0x4B }, { 0x3B, 4, 0x4C }, { 0xAB, 4, 0x4D }, { 0x59, 4, 0x4E },
+        { 0xB5, 4, 0x4F }, { 0xBF, 3, 0x50 }, { 0x8D, 5, 0x51 }, { 0x4A, 3, 0x52 }, { 0x29, 5, 0x53 },
+        { 0x11, 5, 0x54 }, { 0x2A, 3, 0x55 }, { 0xBD, 3, 0x56 },
+        { 0x9B, 3, 0x57 }, { 0x76, 5, 0x58 }, { 0xBA, 5, 0x59 }, { 0x99, 3, 0x5A },
+        { 0x80, 4, 0x5B }, { 0xB7, 4, 0x5C }, { 0x77, 3, 0x5D }, { 0x37, 5, 0x5E }, { 0x7A, 4, 0x5F },
+        { 0xC4, 5, 0x60 }, { 0x2C, 3, 0x61 }, { 0x95, 5, 0x62 }, { 0xB8, 3, 0x63 }, { 0xB2, 3, 0x64 },
+        { 0xA0, 5, 0x65 }, { 0x6E, 3, 0x66 }, { 0x87, 4, 0x67 }, { 0x24, 5, 0x68 }, { 0xAD, 4, 0x69 },
+        { 0x82, 5, 0x6A }, { 0x1B, 5, 0x6B }, { 0x32, 3, 0x6C }, { 0x8B, 5, 0x6D }, { 0xCB, 3, 0x6E },
+        { 0x0C, 5, 0x6F }, { 0x3F, 4, 0x70 }, { 0xB3, 4, 0x71 }, { 0x5D, 3, 0x72 }, { 0xCF, 3, 0x73 },
+        { 0x08, 5, 0x74 }, { 0x1F, 5, 0x75 }, { 0x85, 3, 0x76 }, { 0xD3, 4, 0x77 }, { 0x0B, 4, 0x78 },
+        { 0x2D, 4, 0x79 }, { 0x6F, 3, 0x7A }, { 0x1C, 3, 0x7B }, { 0x69, 5, 0x7C }, { 0xB1, 3, 0x7D },
+        { 0x93, 5, 0x7E }, { 0x30, 3, 0x7F }, { 0xAF, 3, 0x80 }, { 0xB9, 3, 0x81 }, { 0x43, 3, 0x82 },
+        { 0xAC, 5, 0x83 }, { 0x8A, 3, 0x84 }, { 0x15, 3, 0x85 }, { 0x4D, 5, 0x86 }, { 0xA3, 5, 0x87 },
+        { 0x9D, 4, 0x88 }, { 0x9E, 3, 0x89 }, { 0x22, 5, 0x8A }, { 0x84, 4, 0x8B }, { 0x35, 3, 0x8C },
+        { 0xC7, 4, 0x8D }, { 0xA2, 4, 0x8E }, { 0x12, 5, 0x8F }, { 0x39, 3, 0x90 }, { 0x07, 4, 0x91 },
+        { 0x06, 5, 0x92 }, { 0x0F, 4, 0x93 }, { 0x5C, 3, 0x94 }, { 0x47, 5, 0x95 }, { 0x04, 3, 0x96 },
+        { 0xC0, 5, 0x97 }, { 0x16, 5, 0x98 },
+        { 0x6C, 1, 0xAE }, { 0xC2, 1, 0xAF }, { 0x50, 1, 0xAC }, { 0x92, 1, 0xAD },
+        { 0x7E, 1, 0xB0 }, { 0x7C, 1, 0xB1 }, { 0xED, 1, 0xB1 },
+        { 0xAE, 3, 0xB2 }, { 0x31, 3, 0xB3 }, { 0x81, 3, 0xB4 }, { 0x4C, 3, 0xB5 },
+        { 0x86, 3, 0xB6 }, { 0xF6, 3, 0xB6 }, { 0x79, 3, 0xB7 }, { 0x48, 3, 0xB8 }, { 0xCE, 5, 0xB9 },
+        { 0x52, 3, 0xBB }, { 0x42, 2, 0xBC }, { 0x5E, 3, 0xBD }, { 0xA8, 1, 0xBE }, { 0xD2, 1, 0xBF },
+        { 0x27, 3, 0xC0 }, { 0x63, 3, 0xC1 }, { 0xC9, 1, 0xC2 }, { 0x02, 1, 0xC3 }, { 0x10, 4, 0xC5 },
+        // Runtime quickened field opcodes
+        { 0xD7, 3, 0xB4 }, { 0xD8, 3, 0xB4 }, { 0xDD, 3, 0xB4 }, { 0xE2, 3, 0xB4 },
+        { 0xE9, 3, 0xB4 }, { 0xEA, 3, 0xB4 }, { 0xF2, 3, 0xB4 }, { 0xF5, 3, 0xB4 },
+        { 0xD9, 3, 0xB5 }, { 0xDE, 3, 0xB5 }, { 0xDF, 3, 0xB5 }, { 0xE1, 3, 0xB5 },
+        { 0xE3, 3, 0xB5 }, { 0xE5, 3, 0xB5 }, { 0xEC, 3, 0xB5 }, { 0xF0, 3, 0xB5 }, { 0xF4, 3, 0xB5 }
+    };
+    for (const auto& r : kRules) setOp(r.raw, r.w, r.stdOp);
+
+    branchMap_[0x00] = 0xA4; branchMap_[0x01] = 0xA3; branchMap_[0x5A] = 0xA1;
+    branchMap_[0x70] = 0xA0; branchMap_[0x96] = 0x9F; branchMap_[0xBC] = 0xA2;
+    branchMap_[0x0D] = 0x9D; branchMap_[0x1D] = 0x9B; branchMap_[0x21] = 0x9C;
+    branchMap_[0x3C] = 0x99; branchMap_[0x60] = 0x9E; branchMap_[0xCA] = 0x9A;
+    branchMap_[0x72] = 0xA5; branchMap_[0x75] = 0xA6; branchMap_[0x71] = 0xC7;
+    branchMap_[0xD4] = 0xC6; branchMap_[0x26] = 0xA7; branchMap_[0x25] = 0xC8;
+
+    switchMap_[0xA1] = 0xAA;
+    switchMap_[0xC8] = 0xAB;
+    switchMap_[0xF3] = 0xAB;
+    switchMap_[0xEE] = 0xAB;
+
+    for (std::uint8_t wop : { std::uint8_t{0x8E}, std::uint8_t{0x3A}, std::uint8_t{0xA7}, std::uint8_t{0x90},
+                              std::uint8_t{0x55}, std::uint8_t{0x3D}, std::uint8_t{0x8C}, std::uint8_t{0x5B},
+                              std::uint8_t{0xC1}, std::uint8_t{0xD1}, std::uint8_t{0x8A} }) {
+        wideAllowed_[wop] = true;
+    }
+
+    // Live self-verification against java/lang/Object.toString()Ljava/lang/String;
+    calibrated_ = false;
+    const LoadedClass* objCls = jvm.FindClass("java/lang/Object");
+    if (objCls != nullptr) {
+        const auto* cp = jvm.ReadConstantPoolData(objCls->klassVa);
+        const auto methods = jvm.ReadDeclaredMethods(objCls->klassVa, true);
+        for (const auto& m : methods) {
+            if (m.name == "toString" && m.descriptor == "()Ljava/lang/String;" && !m.bytecodes.empty()) {
+                calibrated_ = true;
+                const auto insns = Decode(m, cp);
+                bool sawNewSb = false, sawHex = false, sawAt = false, sawAreturn = false;
+                for (const auto& ins : insns) {
+                    if (ins.stdOp == 0xBB && ins.typeName == "java/lang/StringBuilder") sawNewSb = true;
+                    if (ins.stdOp == 0xB8 && ins.memberRef.owner == "java/lang/Integer" &&
+                        ins.memberRef.name == "toHexString") sawHex = true;
+                    if ((ins.stdOp == 0x12 || ins.stdOp == 0x13) && ins.stringVal == "@") sawAt = true;
+                    if (ins.stdOp == 0xB0) sawAreturn = true;
+                }
+                calibrated_ = sawNewSb && sawHex && sawAt && sawAreturn;
+                if (!calibrated_) {
+                    std::printf("[static] Calibrate Object.toString failed: newSb=%d toHex=%d at=%d areturn=%d (insns=%zu)\n",
+                                sawNewSb ? 1 : 0, sawHex ? 1 : 0, sawAt ? 1 : 0, sawAreturn ? 1 : 0, insns.size());
+                }
+                break;
+            }
+        }
+    }
+    return calibrated_;
+}
+
+void BytecodeDecoder::SetStringDecryptor(
+    std::string ownerClass,
+    std::string fieldName,
+    const std::vector<std::string>* table
+) {
+    decryptOwner_ = std::move(ownerClass);
+    decryptField_ = std::move(fieldName);
+    decryptTable_ = table;
+}
+
+std::vector<DecodedInsn> BytecodeDecoder::Decode(
+    const JavaMethod& method,
+    const ConstantPoolData* cp
+) const {
+    std::vector<DecodedInsn> out;
+    const auto& code = method.bytecodes;
+    if (!calibrated_ || code.empty()) return out;
+
+    std::uint32_t maxTarget = 0;
+    for (const auto& h : method.handlers) {
+        if (h.endPc > maxTarget && h.endPc <= code.size()) maxTarget = h.endPc;
+        if (h.handlerPc > maxTarget && h.handlerPc < code.size()) maxTarget = h.handlerPc;
+    }
+
+    auto resolveRef = [&](std::uint8_t stdOp, const std::uint8_t* operandPtr, std::size_t width,
+                          std::uint16_t& outCpIdx, CpMemberRef& outRef, std::string& outStr,
+                          std::string& outType, std::int32_t& outInt, float& outFloat,
+                          std::int64_t& outLong, double& outDouble) {
+        outCpIdx = 0;
+        if (cp == nullptr) return;
+        const std::uint16_t rawLe = (width == 1) ? operandPtr[0] : ReadLe16(operandPtr);
+        const std::uint16_t rawBe = (width == 1) ? operandPtr[0] : ReadBe16(operandPtr);
+
+        if (stdOp == 0x12 || stdOp == 0x13 || stdOp == 0x14) {
+            std::uint16_t idx = rawBe;
+            if ((stdOp == 0x12 || stdOp == 0x13) && cp->hasCache && rawLe < cp->referenceMap.size() && cp->referenceMap[rawLe] != 0) {
+                idx = cp->referenceMap[rawLe];
+            }
+            outCpIdx = idx;
+            if (auto sit = cp->strings.find(idx); sit != cp->strings.end()) outStr = sit->second;
+            if (auto cit = cp->classes.find(idx); cit != cp->classes.end()) outType = cit->second;
+            if (auto iit = cp->ints.find(idx); iit != cp->ints.end()) outInt = iit->second;
+            if (auto fit = cp->floats.find(idx); fit != cp->floats.end()) outFloat = fit->second;
+            if (auto lit = cp->longs.find(idx); lit != cp->longs.end()) outLong = lit->second;
+            if (auto dit = cp->doubles.find(idx); dit != cp->doubles.end()) outDouble = dit->second;
+            return;
+        }
+
+        if (stdOp >= 0xB2 && stdOp <= 0xB9) {
+            std::uint16_t idx = rawBe;
+            if (cp->hasCache) {
+                if (rawLe >= cp->cache.size() || cp->cache[rawLe].cpIndex == 0) return;
+                idx = cp->cache[rawLe].cpIndex;
+            }
+            outCpIdx = idx;
+            if (auto mit = cp->memberRefs.find(idx); mit != cp->memberRefs.end()) {
+                outRef = mit->second;
+            }
+            return;
+        }
+
+        if (stdOp == 0xBB || stdOp == 0xBD || stdOp == 0xC0 || stdOp == 0xC1 || stdOp == 0xC5) {
+            outCpIdx = rawBe;
+            if (auto cit = cp->classes.find(rawBe); cit != cp->classes.end()) {
+                outType = cit->second;
+            } else if (auto sit = cp->strings.find(rawBe); sit != cp->strings.end()) {
+                outType = sit->second;
+            }
+        }
+    };
+
+    std::size_t cursor = 0;
+    std::uint8_t lastStdOp = 0;
+    while (cursor < code.size()) {
+        if (IsTerminalStdOp(lastStdOp) && cursor > maxTarget) {
+            bool allZero = true;
+            for (std::size_t k = cursor; k < code.size(); ++k) {
+                if (code[k] != 0) { allZero = false; break; }
+            }
+            if (allZero) break;
+        }
+
+        const std::uint8_t op = code[cursor];
+        const std::uint32_t pc = static_cast<std::uint32_t>(cursor);
+
+        // 1. fast_aldc / fast_aldc_w (0xE6=2, 0xE7=3) and fused xload pair (0xEF=4)
+        if (op == 0xE6 || op == 0xE7) {
+            const std::size_t w = (op == 0xE6) ? 2 : 3;
+            if (cursor + w > code.size()) break;
+            DecodedInsn d{};
+            d.pc = pc;
+            d.rawOp = op;
+            d.stdOp = 0x13;
+            d.length = static_cast<std::uint8_t>(w);
+            if (cp != nullptr && cp->hasCache) {
+                const std::uint16_t ridx = (w == 2) ? code[cursor + 1] : ReadLe16(&code[cursor + 1]);
+                if (ridx < cp->referenceMap.size()) {
+                    d.cpIdx = cp->referenceMap[ridx];
+                    if (auto sit = cp->strings.find(d.cpIdx); sit != cp->strings.end()) d.stringVal = sit->second;
+                    if (auto cit = cp->classes.find(d.cpIdx); cit != cp->classes.end()) d.typeName = cit->second;
+                    if (auto iit = cp->ints.find(d.cpIdx); iit != cp->ints.end()) d.intVal = iit->second;
+                    if (auto fit = cp->floats.find(d.cpIdx); fit != cp->floats.end()) d.floatVal = fit->second;
+                }
+            }
+            out.push_back(std::move(d));
+            lastStdOp = 0x13;
+            cursor += w;
+            continue;
+        }
+        if (op == 0xEF) {
+            if (cursor + 4 > code.size()) break;
+            DecodedInsn d1{}; d1.pc = pc; d1.rawOp = op; d1.stdOp = 0x15; d1.length = 2; d1.intVal = code[cursor + 1]; d1.isLocalLoad = true;
+            DecodedInsn d2{}; d2.pc = pc + 2; d2.rawOp = op; d2.stdOp = 0x15; d2.length = 2; d2.intVal = code[cursor + 3]; d2.isLocalLoad = true;
+            out.push_back(d1);
+            out.push_back(d2);
+            lastStdOp = 0x15;
+            cursor += 4;
+            continue;
+        }
+
+        // 2. Fused aload_0 + getfield (0xE0, 0xE4, 0xF9) -> length 4
+        if (op == 0xE0 || op == 0xE4 || op == 0xF9) {
+            if (cursor + 4 > code.size()) break;
+            DecodedInsn a0{};
+            a0.pc = pc;
+            a0.rawOp = op;
+            a0.stdOp = 0x2A; // aload_0
+            a0.length = 1;
+            a0.intVal = 0;
+            a0.isLocalLoad = true;
+            a0.isFusedAload0Getfield = true;
+
+            DecodedInsn gf{};
+            gf.pc = pc + 1;
+            gf.rawOp = op;
+            gf.stdOp = 0xB4; // getfield
+            gf.length = 3;
+            gf.isFusedAload0Getfield = true;
+            resolveRef(0xB4, &code[cursor + 2], 2, gf.cpIdx, gf.memberRef,
+                       gf.stringVal, gf.typeName, gf.intVal, gf.floatVal, gf.longVal, gf.doubleVal);
+            out.push_back(std::move(a0));
+            out.push_back(std::move(gf));
+            lastStdOp = 0xB4;
+            cursor += 4;
+            continue;
+        }
+
+        // 3. Inline obfuscated constant transforms (0x7D, 0x4F, 0x51, 0x94)
+        if (op == 0x7D || op == 0x4F || op == 0x51 || op == 0x94) {
+            if (cursor + 2 > code.size()) break;
+            const std::uint8_t sel = code[cursor + 1];
+            if (op == 0x51 || op == 0x94) {
+                auto emitLong = [&](std::uint8_t aluStdOp, std::uint64_t val) {
+                    PushAluConstOrBin(out, pc, op, 0x14, static_cast<std::int64_t>(val), true);
+                    PushAluConstOrBin(out, pc, op, aluStdOp, 0, false);
+                };
+                if (op == 0x51) {
+                    switch (sel) {
+                    case 0x16: emitLong(0x61, 0xC487E9870BC4D360ULL); emitLong(0x65, 0xBE8E057C311BA002ULL); emitLong(0x61, 0x3D00006923D7AFCFULL); break;
+                    case 0x44: emitLong(0x65, 0xA7ABC1F01D1CCC6FULL); emitLong(0x65, 0xF32A7EE0AFC1C911ULL); emitLong(0x65, 0xB74EE7F8BBBEBC85ULL); emitLong(0x65, 0x6A420B6DD5BBABADULL); break;
+                    case 0x64: emitLong(0x61, 0x01A88254E22F4869ULL); emitLong(0x83, 0x6C7D43767227DC66ULL); emitLong(0x65, 0xFEF04C6D09D1F475ULL); emitLong(0x65, 0xD058ED2A87058DFEULL); emitLong(0x65, 0x054FB5A14E624DF2ULL); break;
+                    case 0x8E: emitLong(0x83, 0x8D84B54C63AD7AE7ULL); emitLong(0x65, 0xF5EE9D6266B31C2EULL); emitLong(0x83, 0x7E056772C11CB837ULL); break;
+                    case 0x97: emitLong(0x65, 0x4BEE273224037054ULL); emitLong(0x65, 0x550A8ECCE3646921ULL); emitLong(0x61, 0x2D4A20E585F0BF96ULL); emitLong(0x83, 0x5B870E300C4E662FULL); emitLong(0x65, 0x9D1C5C1982F88129ULL); break;
+                    case 0xB4: emitLong(0x65, 0x0A7E7078CF2F197AULL); emitLong(0x65, 0x5E1F89103C7F3489ULL); emitLong(0x65, 0x368B36BC0E42A447ULL); break;
+                    case 0xBD: emitLong(0x83, 0x5E3CFC7CD3E72EAAULL); emitLong(0x83, 0x7B8116D2F09787F8ULL); emitLong(0x83, 0xC01B7EA78E9F7F64ULL); emitLong(0x83, 0xEA8E68A41A4A2B83ULL); emitLong(0x61, 0xCAFBC5CB08193240ULL); emitLong(0x61, 0xACC852F1818AE8A9ULL); break;
+                    default: break;
+                    }
+                } else {
+                    switch (sel) {
+                    case 0x03: emitLong(0x61, 0x054FB5A14E624DF2ULL); emitLong(0x61, 0xD058ED2A87058DFEULL); emitLong(0x61, 0xFEF04C6D09D1F475ULL); emitLong(0x83, 0x6C7D43767227DC66ULL); emitLong(0x65, 0x01A88254E22F4869ULL); break;
+                    case 0x1E: emitLong(0x61, 0x368B36BC0E42A447ULL); emitLong(0x61, 0x5E1F89103C7F3489ULL); emitLong(0x61, 0x0A7E7078CF2F197AULL); break;
+                    case 0x45: emitLong(0x83, 0x7E056772C11CB837ULL); emitLong(0x61, 0xF5EE9D6266B31C2EULL); emitLong(0x83, 0x8D84B54C63AD7AE7ULL); break;
+                    case 0x86: emitLong(0x65, 0x3D00006923D7AFCFULL); emitLong(0x61, 0xBE8E057C311BA002ULL); emitLong(0x65, 0xC487E9870BC4D360ULL); break;
+                    case 0xC6: emitLong(0x61, 0x6A420B6DD5BBABADULL); emitLong(0x61, 0xB74EE7F8BBBEBC85ULL); emitLong(0x61, 0xF32A7EE0AFC1C911ULL); emitLong(0x61, 0xA7ABC1F01D1CCC6FULL); break;
+                    case 0xF1: emitLong(0x65, 0xACC852F1818AE8A9ULL); emitLong(0x65, 0xCAFBC5CB08193240ULL); emitLong(0x83, 0xEA8E68A41A4A2B83ULL); emitLong(0x83, 0xC01B7EA78E9F7F64ULL); emitLong(0x83, 0x7B8116D2F09787F8ULL); emitLong(0x83, 0x5E3CFC7CD3E72EAAULL); break;
+                    case 0xFE: emitLong(0x61, 0x9D1C5C1982F88129ULL); emitLong(0x83, 0x5B870E300C4E662FULL); emitLong(0x65, 0x2D4A20E585F0BF96ULL); emitLong(0x61, 0x550A8ECCE3646921ULL); emitLong(0x61, 0x4BEE273224037054ULL); break;
+                    default: break;
+                    }
+                }
+            }
+            lastStdOp = 0x00;
+            cursor += 2;
+            continue;
+        }
+
+        // 4. Wide prefix (0x23)
+        if (op == 0x23) {
+            if (cursor + 2 > code.size()) break;
+            const std::uint8_t sub = code[cursor + 1];
+            const std::size_t w = (sub == 0x8A) ? 6 : 4;
+            if (!wideAllowed_[sub] || cursor + w > code.size()) break;
+            DecodedInsn d{};
+            d.pc = pc;
+            d.rawOp = sub;
+            d.stdOp = table_[sub].known ? table_[sub].stdOp : 0x00;
+            d.length = static_cast<std::uint8_t>(w);
+            d.intVal = ReadBe16(&code[cursor + 2]);
+            out.push_back(std::move(d));
+            lastStdOp = d.stdOp;
+            cursor += w;
+            continue;
+        }
+
+        // 5. Switches (tableswitch / lookupswitch)
+        if (switchMap_[op] != 0) {
+            const std::uint8_t sOp = switchMap_[op];
+            const std::size_t pad = (4 - ((cursor + 1) & 3)) & 3;
+            std::size_t p = cursor + 1 + pad;
+            if (p + 8 > code.size()) break;
+            const std::int32_t def = ReadBeS32(&code[p]);
+            if (def > 0 && cursor + def < code.size()) {
+                maxTarget = (std::max)(maxTarget, static_cast<std::uint32_t>(cursor + def));
+            }
+            if (sOp == 0xAA) {
+                if (p + 12 > code.size()) break;
+                const std::int32_t lo = ReadBeS32(&code[p + 4]);
+                const std::int32_t hi = ReadBeS32(&code[p + 8]);
+                p += 12;
+                if (hi < lo || static_cast<std::int64_t>(hi) - lo > 100000) break;
+                const std::size_t cnt = static_cast<std::size_t>(hi - lo) + 1;
+                if (p + cnt * 4 > code.size()) break;
+                for (std::size_t k = 0; k < cnt; ++k) {
+                    const std::int32_t off = ReadBeS32(&code[p + k * 4]);
+                    if (off > 0 && cursor + off < code.size()) {
+                        maxTarget = (std::max)(maxTarget, static_cast<std::uint32_t>(cursor + off));
+                    }
+                }
+                p += cnt * 4;
+            } else {
+                const std::int32_t nPairs = ReadBeS32(&code[p + 4]);
+                p += 8;
+                if (nPairs < 0 || nPairs > 100000 || p + static_cast<std::size_t>(nPairs) * 8 > code.size()) break;
+                for (std::int32_t k = 0; k < nPairs; ++k) {
+                    const std::int32_t off = ReadBeS32(&code[p + k * 8 + 4]);
+                    if (off > 0 && cursor + off < code.size()) {
+                        maxTarget = (std::max)(maxTarget, static_cast<std::uint32_t>(cursor + off));
+                    }
+                }
+                p += static_cast<std::size_t>(nPairs) * 8;
+            }
+            DecodedInsn d{};
+            d.pc = pc;
+            d.rawOp = op;
+            d.stdOp = sOp;
+            d.length = static_cast<std::uint8_t>((std::min<std::size_t>)(255, p - cursor));
+            out.push_back(std::move(d));
+            lastStdOp = sOp;
+            cursor = p;
+            continue;
+        }
+
+        // 6. Branches
+        if (branchMap_[op] != 0) {
+            const std::uint8_t bOp = branchMap_[op];
+            const std::size_t dispW = (bOp == 0xC8 || bOp == 0xC9) ? 4 : 2;
+            const std::size_t w = 1 + dispW;
+            if (cursor + w > code.size()) break;
+            const std::int32_t disp = (dispW == 4) ? ReadBeS32(&code[cursor + 1]) : ReadBeS16(&code[cursor + 1]);
+            if (disp > 0 && cursor + disp < code.size()) {
+                maxTarget = (std::max)(maxTarget, static_cast<std::uint32_t>(cursor + disp));
+            }
+            DecodedInsn d{};
+            d.pc = pc;
+            d.rawOp = op;
+            d.stdOp = bOp;
+            d.length = static_cast<std::uint8_t>(w);
+            d.intVal = disp;
+            out.push_back(std::move(d));
+            lastStdOp = bOp;
+            cursor += w;
+            continue;
+        }
+
+        // 7. Fixed-width table instructions
+        const OpEntry ent = table_[op];
+        if (!ent.known || cursor + ent.width > code.size()) {
+            break;
+        }
+        DecodedInsn d{};
+        d.pc = pc;
+        d.rawOp = op;
+        d.stdOp = ent.stdOp;
+        d.length = ent.width;
+
+        if (ent.stdOp >= 0x02 && ent.stdOp <= 0x08) {
+            d.isNumericConst = true;
+            d.intVal = static_cast<std::int32_t>(ent.stdOp) - 3;
+        } else if (ent.stdOp == 0x09 || ent.stdOp == 0x0A) {
+            d.isNumericConst = true;
+            d.longVal = static_cast<std::int64_t>(ent.stdOp - 0x09);
+        } else if (ent.stdOp >= 0x0B && ent.stdOp <= 0x0D) {
+            d.isNumericConst = true;
+            d.floatVal = static_cast<float>(ent.stdOp - 0x0B);
+        } else if (ent.stdOp == 0x0E || ent.stdOp == 0x0F) {
+            d.isNumericConst = true;
+            d.doubleVal = static_cast<double>(ent.stdOp - 0x0E);
+        } else if (ent.stdOp == 0x10) {
+            d.isNumericConst = true;
+            d.intVal = static_cast<std::int8_t>(code[cursor + 1]);
+        } else if (ent.stdOp == 0x11) {
+            d.isNumericConst = true;
+            d.intVal = ReadBeS16(&code[cursor + 1]);
+        } else if (ent.stdOp == 0x12 || ent.stdOp == 0x13 || ent.stdOp == 0x14 || IsRefStdOp(ent.stdOp) || ent.stdOp == 0xC5) {
+            resolveRef(ent.stdOp, &code[cursor + 1], (ent.stdOp == 0x12) ? 1 : 2,
+                       d.cpIdx, d.memberRef, d.stringVal, d.typeName, d.intVal, d.floatVal, d.longVal, d.doubleVal);
+            if (ent.stdOp == 0x12 || ent.stdOp == 0x13 || ent.stdOp == 0x14) {
+                d.isNumericConst = d.stringVal.empty() && d.typeName.empty();
+            }
+        } else if (ent.stdOp >= 0x15 && ent.stdOp <= 0x19) {
+            d.isLocalLoad = true;
+            d.intVal = code[cursor + 1];
+        } else if (ent.stdOp >= 0x1A && ent.stdOp <= 0x2D) {
+            d.isLocalLoad = true;
+            d.intVal = (ent.stdOp - 0x1A) & 3;
+        } else if (ent.stdOp >= 0x36 && ent.stdOp <= 0x3A) {
+            d.isLocalStore = true;
+            d.intVal = code[cursor + 1];
+        } else if (ent.stdOp >= 0x3B && ent.stdOp <= 0x4E) {
+            d.isLocalStore = true;
+            d.intVal = (ent.stdOp - 0x3B) & 3;
+        } else if (ent.stdOp == 0x84) {
+            d.intVal = code[cursor + 1];
+        }
+
+        out.push_back(std::move(d));
+        lastStdOp = ent.stdOp;
+        cursor += ent.width;
+    }
+
+    // Filter out NOP instructions? Wait: remove stdOp == 0x00 (padding/junk NOP) so consecutive pattern matching is clean
+    std::erase_if(out, [](const DecodedInsn& d) { return d.stdOp == 0x00; });
+
+    // Fold encrypted string table loads [getstatic decryptor.field; intConst N; aaload] -> ldc stringVal
+    if (decryptTable_ != nullptr && !decryptOwner_.empty() && out.size() >= 3) {
+        std::vector<DecodedInsn> folded;
+        folded.reserve(out.size());
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            if (i + 2 < out.size() &&
+                out[i].stdOp == 0xB2 &&
+                out[i].memberRef.owner == decryptOwner_ &&
+                out[i].memberRef.name == decryptField_ &&
+                out[i + 1].isNumericConst &&
+                out[i + 2].stdOp == 0x32) {
+                const std::int32_t sidx = out[i + 1].intVal;
+                if (sidx >= 0 && static_cast<std::size_t>(sidx) < decryptTable_->size()) {
+                    DecodedInsn ldc{};
+                    ldc.pc = out[i].pc;
+                    ldc.rawOp = out[i + 2].rawOp;
+                    ldc.stdOp = 0x13;
+                    ldc.length = 3;
+                    ldc.stringVal = (*decryptTable_)[static_cast<std::size_t>(sidx)];
+                    folded.push_back(std::move(ldc));
+                    i += 2;
+                    continue;
+                }
+            }
+            folded.push_back(std::move(out[i]));
+        }
+        out = std::move(folded);
+    }
+    return out;
+}
+
+void BytecodeDecoder::ExtractDecryptorStrings(
+    const std::vector<std::uint8_t>& rawBytecodes,
+    const ConstantPoolData* cp,
+    std::vector<std::string>& outStrings
+) const {
+    if (!calibrated_ || rawBytecodes.empty() || decryptTable_ == nullptr || decryptOwner_.empty()) return;
+    JavaMethod dummy{};
+    dummy.bytecodes = rawBytecodes;
+    const auto insns = Decode(dummy, cp);
+    for (const auto& ins : insns) {
+        if (ins.stdOp == 0x13 && !ins.stringVal.empty()) {
+            outStrings.push_back(ins.stringVal);
+        }
+    }
+}
+
+bool BytecodeDecoder::ExtractCoordCodecSteps(
+    const std::vector<DecodedInsn>& insns,
+    std::size_t startIdx,
+    std::size_t endIdx,
+    std::vector<CodecAluStep>& outSteps
+) {
+    outSteps.clear();
+    if (startIdx >= endIdx || endIdx >= insns.size()) return false;
+
+    enum class ExprKind { Val, Const, Add, Sub, Xor, Shl, LShr, Ror, Rol };
+    struct Expr {
+        ExprKind kind = ExprKind::Val;
+        std::uint64_t imm = 0;
+        int lhs = -1;
+        int rhs = -1;
+    };
+    std::vector<Expr> arena;
+    auto mkVal = [&]() { arena.push_back(Expr{ ExprKind::Val, 0, -1, -1 }); return static_cast<int>(arena.size() - 1); };
+    auto mkConst = [&](std::uint64_t v) { arena.push_back(Expr{ ExprKind::Const, v, -1, -1 }); return static_cast<int>(arena.size() - 1); };
+    auto mkBin = [&](ExprKind k, int a, int b) { arena.push_back(Expr{ k, 0, a, b }); return static_cast<int>(arena.size() - 1); };
+
+    std::vector<int> stack{ mkVal() };
+    std::unordered_map<std::int32_t, int> locals;
+
+    for (std::size_t i = startIdx + 1; i < endIdx; ++i) {
+        const auto& ins = insns[i];
+        const std::uint8_t op = ins.stdOp;
+        if (op == 0x09 || op == 0x0A || (op == 0x14 && ins.isNumericConst)) {
+            stack.push_back(mkConst(static_cast<std::uint64_t>(ins.longVal)));
+        } else if (op == 0x10 || op == 0x11 || (op >= 0x02 && op <= 0x08)) {
+            stack.push_back(mkConst(static_cast<std::uint64_t>(ins.intVal)));
+        } else if (op == 0x12 || op == 0x13) {
+            stack.push_back(mkConst(static_cast<std::uint64_t>(ins.intVal)));
+        } else if (ins.isLocalLoad) {
+            const auto lit = locals.find(ins.intVal);
+            if (lit == locals.end()) return false;
+            stack.push_back(lit->second);
+        } else if (ins.isLocalStore) {
+            if (stack.empty()) return false;
+            locals[ins.intVal] = stack.back();
+            stack.pop_back();
+        } else if (op == 0x5C) { // dup2 (long takes 1 slot in our value stack)
+            if (stack.empty()) return false;
+            stack.push_back(stack.back());
+        } else if (op == 0x59) { // dup
+            if (stack.empty()) return false;
+            stack.push_back(stack.back());
+        } else if (op == 0x57 || op == 0x58) { // pop/pop2
+            if (stack.empty()) return false;
+            stack.pop_back();
+        } else if (op == 0x61 || op == 0x65 || op == 0x83 || op == 0x79 || op == 0x7D || op == 0x81) {
+            if (stack.size() < 2) return false;
+            const int b = stack.back(); stack.pop_back();
+            const int a = stack.back(); stack.pop_back();
+            // Constant fold if both const
+            if (arena[a].kind == ExprKind::Const && arena[b].kind == ExprKind::Const) {
+                std::uint64_t r = 0;
+                if (op == 0x61) r = arena[a].imm + arena[b].imm;
+                else if (op == 0x65) r = arena[a].imm - arena[b].imm;
+                else if (op == 0x83) r = arena[a].imm ^ arena[b].imm;
+                else if (op == 0x79) r = arena[a].imm << (arena[b].imm & 63U);
+                else if (op == 0x7D) r = arena[a].imm >> (arena[b].imm & 63U);
+                else r = arena[a].imm | arena[b].imm;
+                stack.push_back(mkConst(r));
+            } else if (op == 0x81 &&
+                       ((arena[a].kind == ExprKind::Shl && arena[b].kind == ExprKind::LShr) ||
+                        (arena[a].kind == ExprKind::LShr && arena[b].kind == ExprKind::Shl))) {
+                const auto& shl = (arena[a].kind == ExprKind::Shl) ? arena[a] : arena[b];
+                const auto& shr = (arena[a].kind == ExprKind::LShr) ? arena[a] : arena[b];
+                if (arena[shl.rhs].kind != ExprKind::Const || arena[shr.rhs].kind != ExprKind::Const) return false;
+                const std::uint32_t lAmt = static_cast<std::uint32_t>(arena[shl.rhs].imm & 63U);
+                const std::uint32_t rAmt = static_cast<std::uint32_t>(arena[shr.rhs].imm & 63U);
+                if (lAmt + rAmt != 64U) return false;
+                arena.push_back(Expr{ ExprKind::Rol, lAmt, shl.lhs, -1 });
+                stack.push_back(static_cast<int>(arena.size() - 1));
+            } else {
+                const ExprKind ek = (op == 0x61) ? ExprKind::Add :
+                                    (op == 0x65) ? ExprKind::Sub :
+                                    (op == 0x83) ? ExprKind::Xor :
+                                    (op == 0x79) ? ExprKind::Shl : ExprKind::LShr;
+                stack.push_back(mkBin(ek, a, b));
+            }
+        } else {
+            return false;
+        }
+    }
+
+    if (stack.size() != 1) return false;
+    std::function<bool(int)> flatten = [&](int idx) -> bool {
+        const Expr e = arena[idx];
+        if (e.kind == ExprKind::Val) return true;
+        if (e.kind == ExprKind::Rol) {
+            if (!flatten(e.lhs)) return false;
+            outSteps.push_back(CodecAluStep{ CodecAluStep::Kind::Rol, 0, static_cast<std::uint32_t>(e.imm) });
+            return true;
+        }
+        if (e.kind == ExprKind::Xor || e.kind == ExprKind::Add || e.kind == ExprKind::Sub) {
+            if (arena[e.rhs].kind == ExprKind::Const) {
+                if (!flatten(e.lhs)) return false;
+                const auto k = (e.kind == ExprKind::Add) ? CodecAluStep::Kind::Add :
+                               (e.kind == ExprKind::Sub) ? CodecAluStep::Kind::Sub : CodecAluStep::Kind::Xor;
+                outSteps.push_back(CodecAluStep{ k, arena[e.rhs].imm, 0 });
+                return true;
+            }
+            if ((e.kind == ExprKind::Xor || e.kind == ExprKind::Add) && arena[e.lhs].kind == ExprKind::Const) {
+                if (!flatten(e.rhs)) return false;
+                const auto k = (e.kind == ExprKind::Add) ? CodecAluStep::Kind::Add : CodecAluStep::Kind::Xor;
+                outSteps.push_back(CodecAluStep{ k, arena[e.lhs].imm, 0 });
+                return true;
+            }
+        }
+        return false;
+    };
+    return flatten(stack.front());
+}
+
+StaticIndex::StaticIndex(JvmRuntime& jvm, BytecodeDecoder& decoder) noexcept
+    : jvm_(jvm), decoder_(decoder) {}
+
+void StaticIndex::SetStringDecryptorInfo(
+    std::string owner,
+    std::string field,
+    const std::vector<std::string>* table
+) {
+    decryptOwner_ = std::move(owner);
+    decryptField_ = std::move(field);
+    decryptTable_ = table;
+    decoder_.SetStringDecryptor(decryptOwner_, decryptField_, decryptTable_);
+}
+
+void StaticIndex::BuildMetadataIndex(bool includeBootstrap) {
+    indexedKlasses_.clear();
+    strExactToKlasses_.clear();
+    refClassToKlasses_.clear();
+    refMemberToKlasses_.clear();
+    subclassesMap_.clear();
+    implementersMap_.clear();
+    superNamesCache_.clear();
+
+    const auto& allClasses = jvm_.Classes();
+    indexedKlasses_.reserve(allClasses.size());
+
+    for (const auto& cls : allClasses) {
+        if (cls.isArray) continue;
+        if (!includeBootstrap && cls.isBootstrap) continue;
+        indexedKlasses_.push_back(cls.klassVa);
+
+        // Superclass chain
+        const std::uintptr_t superVa = jvm_.ReadSuperKlass(cls.klassVa);
+        if (superVa != 0) {
+            const std::string superName = jvm_.ReadKlassName(superVa);
+            if (!superName.empty()) {
+                subclassesMap_[superName].push_back(cls.klassVa);
+            }
+        }
+
+        // Constant pool strings + member refs
+        const auto* cp = jvm_.ReadConstantPoolData(cls.klassVa);
+        if (cp != nullptr) {
+            std::unordered_set<std::string> seenStrs;
+            auto addStr = [&](const std::string& s) {
+                if (s.empty() || s.size() > 200) return;
+                if (seenStrs.insert(s).second) {
+                    strExactToKlasses_[s].push_back(cls.klassVa);
+                }
+            };
+            for (const auto& [_, s] : cp->strings) addStr(s);
+            for (const auto& [_, s] : cp->utf8) addStr(s);
+
+            std::unordered_set<std::string> seenCls;
+            for (const auto& [_, cn] : cp->classes) {
+                if (!cn.empty() && cn != cls.internalName && seenCls.insert(cn).second) {
+                    refClassToKlasses_[cn].push_back(cls.klassVa);
+                }
+            }
+            std::unordered_set<std::string> seenRefs;
+            for (const auto& [_, mr] : cp->memberRefs) {
+                if (!mr.valid) continue;
+                if (mr.owner != cls.internalName && seenCls.insert(mr.owner).second) {
+                    refClassToKlasses_[mr.owner].push_back(cls.klassVa);
+                }
+                const std::string key = mr.owner + "." + mr.name + mr.descriptor;
+                if (seenRefs.insert(key).second) {
+                    refMemberToKlasses_[key].push_back(cls.klassVa);
+                }
+            }
+        }
+    }
+
+    // Populate decrypted string table references across all callers of the string decryptor
+    if (decryptTable_ != nullptr && !decryptOwner_.empty() && decoder_.IsCalibrated()) {
+        const std::string decKey = decryptOwner_ + "." + decryptField_ + "[Ljava/lang/String;";
+        const auto callerIt = refMemberToKlasses_.find(decKey);
+        if (callerIt != refMemberToKlasses_.end()) {
+            for (std::uintptr_t kva : callerIt->second) {
+                const auto* cp = jvm_.ReadConstantPoolData(kva);
+                if (cp == nullptr) continue;
+                const auto rawMethods = jvm_.ReadClassMethodBytecodes(kva);
+                if (rawMethods.empty()) continue;
+                std::unordered_set<std::string> seenDec;
+                std::vector<std::string> decStrs;
+                for (const auto& rm : rawMethods) {
+                    decStrs.clear();
+                    decoder_.ExtractDecryptorStrings(rm, cp, decStrs);
+                    for (const auto& s : decStrs) {
+                        if (!s.empty() && s.size() <= 200 && seenDec.insert(s).second) {
+                            strExactToKlasses_[s].push_back(kva);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void StaticIndex::EnsureClassDecoded(std::uintptr_t klassVa) {
+    if (klassVa == 0 || decodedClasses_.count(klassVa)) return;
+    decodedClasses_.insert(klassVa);
+    (void)jvm_.ReadDeclaredFields(klassVa);
+    const auto* cp = jvm_.ReadConstantPoolData(klassVa);
+    const auto methods = jvm_.ReadDeclaredMethods(klassVa, true);
+    auto& vec = decodedMethods_[klassVa];
+    vec.reserve(methods.size());
+    for (const auto& m : methods) {
+        DecodedMethodBody body{};
+        body.insns = decoder_.Decode(m, cp);
+        body.method = m;
+        vec.push_back(std::move(body));
+    }
+}
+
+void StaticIndex::EnsureClassDecodedByName(std::string_view internalName) {
+    for (const auto* lc : jvm_.FindAllClasses(internalName)) {
+        if (lc != nullptr) EnsureClassDecoded(lc->klassVa);
+    }
+}
+
+const LoadedClass* StaticIndex::PrimaryClass(std::string_view internalName) const {
+    return jvm_.FindClass(internalName);
+}
+
+std::vector<const LoadedClass*> StaticIndex::AllClasses(std::string_view internalName) const {
+    return jvm_.FindAllClasses(internalName);
+}
+
+std::vector<std::uintptr_t> StaticIndex::ClassesWithString(std::string_view exact) const {
+    const auto it = strExactToKlasses_.find(std::string(exact));
+    return (it != strExactToKlasses_.end()) ? it->second : std::vector<std::uintptr_t>{};
+}
+
+std::vector<std::uintptr_t> StaticIndex::ClassesWithStringContaining(std::string_view substr) const {
+    std::vector<std::uintptr_t> out;
+    if (substr.empty()) return out;
+    std::unordered_set<std::uintptr_t> seen;
+    for (const auto& [s, list] : strExactToKlasses_) {
+        if (s.find(substr) != std::string::npos) {
+            for (std::uintptr_t kva : list) {
+                if (seen.insert(kva).second) out.push_back(kva);
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<std::uintptr_t> StaticIndex::ClassesReferencingClass(std::string_view internalName) const {
+    const auto it = refClassToKlasses_.find(std::string(internalName));
+    return (it != refClassToKlasses_.end()) ? it->second : std::vector<std::uintptr_t>{};
+}
+
+std::vector<std::uintptr_t> StaticIndex::ClassesReferencingMember(
+    std::string_view owner,
+    std::string_view name,
+    std::string_view descriptor
+) const {
+    const std::string key = std::string(owner) + "." + std::string(name) + std::string(descriptor);
+    const auto it = refMemberToKlasses_.find(key);
+    return (it != refMemberToKlasses_.end()) ? it->second : std::vector<std::uintptr_t>{};
+}
+
+std::vector<std::uintptr_t> StaticIndex::SubclassesOf(std::string_view baseInternalName) const {
+    const auto it = subclassesMap_.find(std::string(baseInternalName));
+    return (it != subclassesMap_.end()) ? it->second : std::vector<std::uintptr_t>{};
+}
+
+std::vector<std::uintptr_t> StaticIndex::SubclassesRecursive(std::string_view baseInternalName) const {
+    std::vector<std::uintptr_t> out;
+    std::unordered_set<std::uintptr_t> visited;
+    std::vector<std::string> queue{ std::string(baseInternalName) };
+    std::unordered_set<std::string> queued{ std::string(baseInternalName) };
+    for (std::size_t qi = 0; qi < queue.size(); ++qi) {
+        const auto it = subclassesMap_.find(queue[qi]);
+        if (it == subclassesMap_.end()) continue;
+        for (std::uintptr_t sub : it->second) {
+            if (!visited.insert(sub).second) continue;
+            out.push_back(sub);
+            const std::string subName = jvm_.ReadKlassName(sub);
+            if (!subName.empty() && queued.insert(subName).second) {
+                queue.push_back(subName);
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<std::uintptr_t> StaticIndex::ImplementersOf(std::string_view ifaceInternalName) const {
+    const auto it = implementersMap_.find(std::string(ifaceInternalName));
+    return (it != implementersMap_.end()) ? it->second : std::vector<std::uintptr_t>{};
+}
+
+std::vector<std::string> StaticIndex::SuperChainNames(std::uintptr_t klassVa) const {
+    if (const auto it = superNamesCache_.find(klassVa); it != superNamesCache_.end()) {
+        return it->second;
+    }
+    std::vector<std::string> out;
+    for (std::uintptr_t k : jvm_.SuperChain(klassVa)) {
+        const std::string nm = jvm_.ReadKlassName(k);
+        if (!nm.empty()) out.push_back(nm);
+    }
+    return out;
+}
+
+bool StaticIndex::InheritsFrom(std::uintptr_t subKlassVa, std::string_view baseInternalName) const {
+    for (std::uintptr_t k : jvm_.SuperChain(subKlassVa)) {
+        if (jvm_.ReadKlassName(k) == baseInternalName) return true;
+    }
+    return false;
+}
+
+const std::vector<JavaField>& StaticIndex::FieldsOf(std::uintptr_t klassVa) {
+    if (const auto it = decodedFields_.find(klassVa); it != decodedFields_.end()) {
+        return it->second;
+    }
+    auto [insIt, _] = decodedFields_.emplace(klassVa, jvm_.ReadDeclaredFields(klassVa));
+    return insIt->second;
+}
+
+const std::vector<StaticIndex::DecodedMethodBody>& StaticIndex::MethodsOf(std::uintptr_t klassVa) {
+    EnsureClassDecoded(klassVa);
+    return decodedMethods_[klassVa];
+}
+
+const StaticIndex::DecodedMethodBody* StaticIndex::FindMethod(
+    std::uintptr_t klassVa,
+    std::string_view name,
+    std::string_view desc
+) {
+    const auto& ms = MethodsOf(klassVa);
+    for (const auto& m : ms) {
+        if (m.method.name == name && m.method.descriptor == desc) {
+            return &m;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace szd

@@ -53,6 +53,50 @@ constexpr std::uint32_t kMaxVtableSlots = 64;
     return body.find_first_of(".;[") == std::string_view::npos;
 }
 
+[[nodiscard]] bool IsMethodName(std::string_view s) noexcept {
+    if (s == "<init>" || s == "<clinit>") return true;
+    return IsIdentifierStr(s);
+}
+
+[[nodiscard]] std::size_t FieldTypeEnd(std::string_view s, std::size_t pos) noexcept {
+    std::size_t i = pos;
+    while (i < s.size() && s[i] == '[' && (i - pos) < 255) {
+        ++i;
+    }
+    if (i >= s.size()) return std::string_view::npos;
+    if (s[i] != 'L') {
+        return std::string_view("BCDFIJSZ").find(s[i]) != std::string_view::npos
+            ? (i + 1) : std::string_view::npos;
+    }
+    const std::size_t end = s.find(';', i + 1);
+    if (end == std::string_view::npos || end == i + 1) return std::string_view::npos;
+    const auto body = s.substr(i + 1, end - i - 1);
+    if (body.find_first_of(".;[()") != std::string_view::npos) return std::string_view::npos;
+    return end + 1;
+}
+
+[[nodiscard]] std::optional<std::uint32_t> MethodParameterSlots(std::string_view desc) noexcept {
+    if (desc.size() < 3 || desc.front() != '(') return std::nullopt;
+    std::size_t pos = 1;
+    std::uint32_t slots = 0;
+    while (pos < desc.size() && desc[pos] != ')') {
+        const std::size_t next = FieldTypeEnd(desc, pos);
+        if (next == std::string_view::npos) return std::nullopt;
+        const bool isWideSingle = (next == pos + 1) && (desc[pos] == 'J' || desc[pos] == 'D');
+        slots += isWideSingle ? 2U : 1U;
+        pos = next;
+    }
+    if (pos >= desc.size() || desc[pos] != ')') return std::nullopt;
+    ++pos;
+    if (pos >= desc.size()) return std::nullopt;
+    if (desc[pos] == 'V') {
+        return (pos + 1 == desc.size()) ? std::optional<std::uint32_t>(slots) : std::nullopt;
+    }
+    const std::size_t retEnd = FieldTypeEnd(desc, pos);
+    if (retEnd != desc.size()) return std::nullopt;
+    return slots;
+}
+
 [[nodiscard]] std::vector<std::uint32_t> SlotOrder() {
     std::vector<std::uint32_t> order{ 9, 20 };
     for (std::uint32_t s = 0; s < kMaxVtableSlots; ++s) {
@@ -211,20 +255,37 @@ public:
         std::uint32_t cpCacheOff = 0;
         std::uint32_t cpRefMapOff = 0;
         std::uint32_t slotMethodArr = 0;
+        std::uint32_t slotMethodPrint = 0;
+        std::uint32_t methodNameDecRva = 0;
+        std::uint32_t methodSigDecRva = 0;
         std::uint32_t methodCmOff = 0;
+        std::uint32_t methodFlagsOff = 0;
+        std::uint32_t methodI2iOff = 0;
+        std::uint32_t methodInterpOff = 0;
+        std::uint32_t methodCompOff = 0;
+        std::uint32_t methodCodeOff = 0;
+        std::uint32_t klassMethodCountOff = 0;
         std::uint32_t cmConstOff = 0;
         std::uint32_t cmSizeWordsOff = 0;
+        std::uint32_t cmParamsOff = 0;
+        std::uint32_t cmFlagsOff = 0;
         std::uint32_t cmCodeOff = 0;
         if (!DeriveMethodAndPoolCacheOffsets(
-                classKlass_, pool, cp, slotCp, slotFieldArr, fieldArr,
-                cpCacheOff, cpRefMapOff, slotMethodArr, methodCmOff,
-                cmConstOff, cmSizeWordsOff, cmCodeOff, outError)) {
+                klasses, classKlass_, pool, cp, slotCp, slotFieldArr, fieldArr,
+                cpCacheOff, cpRefMapOff, slotMethodArr, slotMethodPrint,
+                methodNameDecRva, methodSigDecRva, methodCmOff, methodFlagsOff,
+                methodI2iOff, methodInterpOff, methodCompOff, methodCodeOff,
+                klassMethodCountOff, cmConstOff, cmSizeWordsOff, cmParamsOff,
+                cmFlagsOff, cmCodeOff, outError)) {
             return false;
         }
 
+        const std::uint32_t slotKlassName = FindKlassNameSlot(
+            klasses, mirrorOf, mirrorNameOff, strValOff, strCoderOff, cp);
+
         out = JvmLayout{};
         out.jvmSha256 = proc_.ComputeModuleFileSha256(jvm_);
-        out.version = 3;
+        out.version = 4;
         out.narrowShift = narrowShift_;
         out.klassNext = kNextOff_;
         out.klassLoaderData = kLoaderOff_;
@@ -232,6 +293,7 @@ public:
         out.klassSuper = kSuperOff_;
         out.klassArrayElement = kElemOff_;
         out.klassFieldCount = fieldCountOff;
+        out.klassMethodCount = klassMethodCountOff;
         out.mirrorKlass = mKlassOff_;
         out.mirrorName = mirrorNameOff;
         out.mirrorClassLoader = mirrorLoaderOff;
@@ -247,12 +309,23 @@ public:
         out.cpRefMap = cpRefMapOff;
         out.cpUtf8Tag = cp.utf8Tag;
         out.symbolHeader = cp.symbolHeader;
+        out.slotKlassName = slotKlassName;
         out.slotConstantPool = slotCp;
         out.slotFieldArray = slotFieldArr;
         out.slotMethodArray = slotMethodArr;
+        out.slotMethodPrint = slotMethodPrint;
+        out.methodNameDecoderRva = methodNameDecRva;
+        out.methodSigDecoderRva = methodSigDecRva;
         out.methodConstMethod = methodCmOff;
+        out.methodFlags = methodFlagsOff;
+        out.methodI2iEntry = methodI2iOff;
+        out.methodInterpretedEntry = methodInterpOff;
+        out.methodCompiledEntry = methodCompOff;
+        out.methodCode = methodCodeOff;
         out.cmConstants = cmConstOff;
         out.cmSizeWords = cmSizeWordsOff;
+        out.cmSizeOfParameters = cmParamsOff;
+        out.cmFlags = cmFlagsOff;
         out.cmCodeOffset = cmCodeOff;
         out.fieldStride = rec.stride;
         out.fieldFlags = rec.flags;
@@ -1101,7 +1174,78 @@ private:
         return true;
     }
 
+    [[nodiscard]] bool IsExecutableVa(std::uintptr_t va) const {
+        if (va < 0x10000ULL) return false;
+        const auto reg = proc_.QueryRegionAt(va);
+        if (!reg.has_value() || reg->state != MEM_COMMIT || (reg->protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+            return false;
+        }
+        const DWORD p = reg->protect & 0xFFU;
+        return p == PAGE_EXECUTE || p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+    }
+
+    [[nodiscard]] std::uint32_t FindKlassNameSlot(
+        const std::unordered_set<std::uintptr_t>& klasses,
+        const std::unordered_map<std::uintptr_t, std::uintptr_t>& mirrorOf,
+        std::uint32_t mirrorNameOff,
+        std::uint32_t strValOff,
+        std::uint32_t strCoderOff,
+        const CpInfo& cp
+    ) {
+        struct Sample { std::uintptr_t kva; std::string slashName; };
+        std::vector<Sample> samples;
+        for (std::uintptr_t kva : klasses) {
+            if (rawKlasses_.at(kva).I32(8) <= 0) continue;
+            auto nm = ReadMirrorNameStr(mirrorOf.at(kva), mirrorNameOff, strValOff, strCoderOff);
+            if (!nm.has_value() || nm->empty()) continue;
+            std::string slash = *nm;
+            for (char& c : slash) if (c == '.') c = '/';
+            samples.push_back(Sample{ kva, std::move(slash) });
+            if (samples.size() >= 3) break;
+        }
+        if (samples.size() < 2) return 0;
+
+        std::vector<std::uint32_t> order{ 6, 8, 32 };
+        for (std::uint32_t s = 0; s < kMaxVtableSlots; ++s) {
+            if (s != 6 && s != 8 && s != 32) order.push_back(s);
+        }
+
+        const std::uintptr_t vt0 = static_cast<std::uintptr_t>(rawKlasses_.at(samples[0].kva).Ptr(0));
+        for (std::uint32_t slot : order) {
+            const auto entry0 = proc_.Read<std::uintptr_t>(vt0 + 8ULL * slot, true);
+            if (!entry0.has_value() || *entry0 < jvm_.base || *entry0 >= jvm_.base + jvm_.imageSize) continue;
+
+            bool allMatch = true;
+            for (const auto& samp : samples) {
+                const auto vt = proc_.Read<std::uintptr_t>(samp.kva, true);
+                const auto ent = vt.has_value() ? proc_.Read<std::uintptr_t>(*vt + 8ULL * slot, true) : std::nullopt;
+                if (!ent.has_value() || *ent == 0) { allMatch = false; break; }
+
+                auto stop = [&](const Regs15& regs) -> std::optional<std::uintptr_t> {
+                    for (std::uint64_t v : regs) {
+                        if (v < 0x10000ULL || v >= (1ULL << 47) || (v & 1ULL) != 0) continue;
+                        const auto lenOpt = proc_.Read<std::uint16_t>(static_cast<std::uintptr_t>(v), true);
+                        if (!lenOpt.has_value() || *lenOpt != samp.slashName.size()) continue;
+                        std::string txt(*lenOpt, '\0');
+                        if (proc_.ReadCached(static_cast<std::uintptr_t>(v) + cp.symbolHeader, txt.data(), *lenOpt) &&
+                            txt == samp.slashName) {
+                            return static_cast<std::uintptr_t>(v);
+                        }
+                    }
+                    return std::nullopt;
+                };
+                if (!emu_.EmulateUntil(*ent, samp.kva, stop, true, 12000).has_value()) {
+                    allMatch = false;
+                    break;
+                }
+            }
+            if (allMatch) return slot;
+        }
+        return 0;
+    }
+
     bool DeriveMethodAndPoolCacheOffsets(
+        const std::unordered_set<std::uintptr_t>& klasses,
         std::uintptr_t klass,
         std::uintptr_t pool,
         const CpInfo& cp,
@@ -1111,9 +1255,20 @@ private:
         std::uint32_t& outCpCacheOff,
         std::uint32_t& outCpRefMapOff,
         std::uint32_t& outSlotMethodArr,
+        std::uint32_t& outSlotMethodPrint,
+        std::uint32_t& outNameDecRva,
+        std::uint32_t& outSigDecRva,
         std::uint32_t& outMethodCmOff,
+        std::uint32_t& outMethodFlagsOff,
+        std::uint32_t& outMethodI2iOff,
+        std::uint32_t& outMethodInterpOff,
+        std::uint32_t& outMethodCompOff,
+        std::uint32_t& outMethodCodeOff,
+        std::uint32_t& outKlassMethodCountOff,
         std::uint32_t& outCmConstOff,
         std::uint32_t& outCmSizeWordsOff,
+        std::uint32_t& outCmParamsOff,
+        std::uint32_t& outCmFlagsOff,
         std::uint32_t& outCmCodeOff,
         std::string& outError
     ) {
@@ -1250,11 +1405,163 @@ private:
         }
 
         const auto mCount = proc_.Read<std::uint32_t>(foundMethodArr, true).value_or(0);
-        const std::uint32_t sample = (std::min<std::uint32_t>)(mCount, 12U);
+        if (mCount == 0 || mCount > 0xFFFFU) {
+            outError = "Invalid method count on java.lang.Class.";
+            return false;
+        }
+        std::vector<std::uintptr_t> classMethods(mCount);
+        if (!proc_.ReadCached(foundMethodArr + 8, classMethods.data(), classMethods.size() * 8ULL)) {
+            outError = "Failed reading java.lang.Class Method* pointers.";
+            return false;
+        }
+
+        // 1. Discover Method name/signature CP-index decoders dynamically from Method::print_value_on call trace
+        outSlotMethodPrint = 0;
+        outNameDecRva = 0;
+        outSigDecRva = 0;
+        std::vector<std::string> classMethodNames;
+        std::vector<std::string> classMethodSigs;
+        {
+            const std::uintptr_t m0 = classMethods.front();
+            const std::uintptr_t mvt = proc_.Read<std::uintptr_t>(m0, true).value_or(0);
+            if (mvt == 0) {
+                outError = "Method vtable unreadable.";
+                return false;
+            }
+            const std::uintptr_t jvmLo = jvm_.base;
+            const std::uintptr_t jvmHi = jvm_.base + jvm_.imageSize;
+            std::unordered_set<std::uintptr_t> mVirtuals;
+            for (std::uint32_t s = 0; s < kMaxVtableSlots; ++s) {
+                const auto e = proc_.Read<std::uintptr_t>(mvt + 8ULL * s, true).value_or(0);
+                if (e < jvmLo || e >= jvmHi) break;
+                mVirtuals.insert(e);
+            }
+
+            std::unordered_set<std::uintptr_t> testedTargets;
+            for (std::uint32_t s = 0; s < kMaxVtableSlots; ++s) {
+                const auto entry = proc_.Read<std::uintptr_t>(mvt + 8ULL * s, true).value_or(0);
+                if (entry < jvmLo || entry >= jvmHi) break;
+                const auto calls = emu_.TraceCalls(entry, m0, true, 25000);
+                std::vector<std::uintptr_t> targets;
+                for (const auto& c : calls) {
+                    if (c.rcx == m0 && c.target >= jvmLo && c.target < jvmHi &&
+                        mVirtuals.find(c.target) == mVirtuals.end() &&
+                        std::find(targets.begin(), targets.end(), c.target) == targets.end()) {
+                        targets.push_back(c.target);
+                    }
+                }
+                if (targets.size() < 2) continue;
+
+                std::uintptr_t foundNameTarget = 0;
+                std::uintptr_t foundSigTarget = 0;
+                std::vector<std::string> candNames;
+                std::vector<std::string> candSigs;
+
+                for (std::uintptr_t target : targets) {
+                    if (!testedTargets.insert(target).second && outNameDecRva != 0 && outSigDecRva != 0) continue;
+
+                    std::vector<std::uint16_t> idxs;
+                    std::vector<std::string> texts;
+                    idxs.reserve(classMethods.size());
+                    texts.reserve(classMethods.size());
+                    bool okAll = true;
+                    for (std::uintptr_t m : classMethods) {
+                        const auto rax = emu_.EmulateCall(target, m, 15000);
+                        if (!rax.has_value()) { okAll = false; break; }
+                        const std::uint16_t idx = static_cast<std::uint16_t>(*rax & 0xFFFFULL);
+                        const auto sym = ReadPoolSymbol(pool, idx, cp);
+                        if (!sym.has_value()) { okAll = false; break; }
+                        idxs.push_back(idx);
+                        texts.push_back(*sym);
+                    }
+                    if (!okAll || texts.size() != classMethods.size()) continue;
+
+                    const bool allSig = std::all_of(texts.begin(), texts.end(), [](const std::string& t) {
+                        return MethodParameterSlots(t).has_value();
+                    });
+                    bool allNames = std::all_of(texts.begin(), texts.end(), [](const std::string& t) {
+                        return IsMethodName(t);
+                    });
+                    if (allNames) {
+                        std::uintptr_t prevAddr = 0;
+                        for (std::size_t i = 0; i < idxs.size(); ++i) {
+                            const std::uintptr_t sa = proc_.Read<std::uintptr_t>(pool + cp.symbolsOff + 8ULL * idxs[i], true).value_or(0) & ~1ULL;
+                            if (i > 0 && sa < prevAddr) { allNames = false; break; }
+                            prevAddr = sa;
+                        }
+                    }
+
+                    if (allSig && foundSigTarget == 0) {
+                        foundSigTarget = target;
+                        candSigs = std::move(texts);
+                    } else if (allNames && !allSig && foundNameTarget == 0) {
+                        foundNameTarget = target;
+                        candNames = std::move(texts);
+                    }
+                    if (foundNameTarget != 0 && foundSigTarget != 0) break;
+                }
+
+                if (foundNameTarget != 0 && foundSigTarget != 0) {
+                    outSlotMethodPrint = s;
+                    outNameDecRva = static_cast<std::uint32_t>(foundNameTarget - jvm_.base);
+                    outSigDecRva = static_cast<std::uint32_t>(foundSigTarget - jvm_.base);
+                    classMethodNames = std::move(candNames);
+                    classMethodSigs = std::move(candSigs);
+                    break;
+                }
+            }
+        }
+        if (outNameDecRva == 0 || outSigDecRva == 0) {
+            outError = "No Method virtual method yielded name and signature decoders.";
+            return false;
+        }
+
+        // 2. Derive Method::_access_flags and ConstMethod::_size_of_parameters
+        outMethodFlagsOff = 0;
+        outCmParamsOff = 0;
+        {
+            std::vector<std::uintptr_t> classCms(classMethods.size());
+            std::vector<std::uint32_t> sigSlots(classMethods.size());
+            for (std::size_t i = 0; i < classMethods.size(); ++i) {
+                classCms[i] = proc_.Read<std::uintptr_t>(classMethods[i] + outMethodCmOff, true).value_or(0);
+                sigSlots[i] = *MethodParameterSlots(classMethodSigs[i]);
+            }
+
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> pairs;
+            for (std::uint32_t fo = 8; fo < 0x60; fo += 2) {
+                bool flagsOk = true;
+                for (std::size_t i = 0; i < classMethods.size(); ++i) {
+                    const auto f = proc_.Read<std::uint16_t>(classMethods[i] + fo, true);
+                    if (!f.has_value() || (*f & ~0x1DFFU) != 0) { flagsOk = false; break; }
+                    if (classMethodNames[i] == "<clinit>" && (*f & 8U) == 0) { flagsOk = false; break; }
+                    if (classMethodNames[i] == "<init>" && (*f & 8U) != 0) { flagsOk = false; break; }
+                }
+                if (!flagsOk) continue;
+
+                for (std::uint32_t po = 0; po < outCmCodeOff; po += 2) {
+                    bool ok = true;
+                    for (std::size_t i = 0; i < classMethods.size(); ++i) {
+                        const auto f = proc_.Read<std::uint16_t>(classMethods[i] + fo, true).value_or(0);
+                        const auto p = proc_.Read<std::uint16_t>(classCms[i] + po, true);
+                        const std::uint32_t expect = sigSlots[i] + ((f & 8U) ? 0U : 1U);
+                        if (!p.has_value() || *p != expect) { ok = false; break; }
+                    }
+                    if (ok) pairs.emplace_back(fo, po);
+                }
+            }
+            if (pairs.size() != 1) {
+                outError = "Method flags / ConstMethod size_of_parameters offsets ambiguous (" + std::to_string(pairs.size()) + ").";
+                return false;
+            }
+            outMethodFlagsOff = pairs[0].first;
+            outCmParamsOff = pairs[0].second;
+        }
+
+        // 3. ConstMethod size_in_words offset
         std::vector<std::uintptr_t> cms;
+        const std::uint32_t sample = (std::min<std::uint32_t>)(mCount, 12U);
         for (std::uint32_t i = 0; i < sample; ++i) {
-            const auto m = proc_.Read<std::uintptr_t>(foundMethodArr + 8 + 8ULL * i, true).value_or(0);
-            const auto cm = proc_.Read<std::uintptr_t>(m + outMethodCmOff, true).value_or(0);
+            const auto cm = proc_.Read<std::uintptr_t>(classMethods[i] + outMethodCmOff, true).value_or(0);
             if (cm != 0) cms.push_back(cm);
         }
 
@@ -1280,6 +1587,209 @@ private:
         if (outCmSizeWordsOff == 0) {
             outError = "ConstMethod size-in-words offset not found.";
             return false;
+        }
+
+        // 4. Sample methods across classes for Klass::method_count, ConstMethod::_flags & Method entry offsets
+        std::vector<std::uintptr_t> sampleMethods = classMethods;
+        std::vector<std::pair<std::uintptr_t, std::uint32_t>> sampledKlassMethodCounts;
+        const auto mSlotEntry = proc_.Read<std::uintptr_t>(*vtOpt + 8ULL * outSlotMethodArr, true).value_or(0);
+        const std::size_t kStep = (std::max<std::size_t>)(1, klasses.size() / 60);
+        std::size_t kIdx = 0;
+        for (std::uintptr_t kva : klasses) {
+            if ((kIdx++ % kStep) != 0) continue;
+            if (kva == klass || rawKlasses_.at(kva).I32(8) <= 0) continue;
+            const auto kPool = FindConstantPoolAt(kva, slotCp, cpHolder_);
+            if (!kPool.has_value()) continue;
+            const auto kVt = proc_.Read<std::uintptr_t>(kva, true).value_or(0);
+            const auto kEnt = proc_.Read<std::uintptr_t>(kVt + 8ULL * outSlotMethodArr, true).value_or(0);
+            if (kEnt == 0) continue;
+
+            std::uintptr_t mArr = 0;
+            auto mStop = [&](const Regs15& regs) -> std::optional<std::uintptr_t> {
+                for (std::uint64_t val : regs) {
+                    if (val < (1ULL << 30) || (val & 7ULL) != 0 || val == kva || val == *kPool) continue;
+                    const auto cnt = proc_.Read<std::uint32_t>(static_cast<std::uintptr_t>(val), true);
+                    if (!cnt.has_value() || *cnt == 0 || *cnt > 0xFFFFU) continue;
+                    const auto m0 = proc_.Read<std::uintptr_t>(static_cast<std::uintptr_t>(val) + 8, true);
+                    if (!m0.has_value() || *m0 < (1ULL << 30) || (*m0 & 7ULL) != 0) continue;
+                    const auto cm0 = proc_.Read<std::uintptr_t>(*m0 + outMethodCmOff, true);
+                    const auto cp0 = (cm0.has_value() && *cm0 >= (1ULL << 30))
+                        ? proc_.Read<std::uintptr_t>(*cm0 + outCmConstOff, true) : std::nullopt;
+                    if (cp0.has_value() && *cp0 == *kPool) {
+                        return static_cast<std::uintptr_t>(val);
+                    }
+                }
+                return std::nullopt;
+            };
+            const auto hitArr = emu_.EmulateUntil(kEnt != 0 ? kEnt : mSlotEntry, kva, mStop, false, 15000);
+            if (!hitArr.has_value()) continue;
+            mArr = *hitArr;
+            const auto cnt = proc_.Read<std::uint32_t>(mArr, true).value_or(0);
+            if (cnt == 0 || cnt > 0xFFFFU) continue;
+            sampledKlassMethodCounts.emplace_back(kva, cnt);
+            std::vector<std::uintptr_t> ms(cnt);
+            if (proc_.ReadCached(mArr + 8, ms.data(), ms.size() * 8ULL)) {
+                sampleMethods.insert(sampleMethods.end(), ms.begin(), ms.end());
+            }
+        }
+
+        // Klass::method_count
+        outKlassMethodCountOff = 0;
+        {
+            std::vector<std::uint32_t> alive;
+            const auto& classKs = rawKlasses_.at(klass);
+            for (std::uint32_t o = 0; o < kKlassScanBytes; o += 2) {
+                if (classKs.U16(o) == mCount) alive.push_back(o);
+            }
+            std::size_t checked = 0;
+            for (const auto& [kva, cnt] : sampledKlassMethodCounts) {
+                if (alive.size() <= 1 && checked >= 4) break;
+                if (checked >= 25) break;
+                const auto& ks = rawKlasses_.at(kva);
+                std::erase_if(alive, [&](std::uint32_t o) { return ks.U16(o) != cnt; });
+                ++checked;
+            }
+            if (alive.size() != 1) {
+                outError = "Klass method count offset is ambiguous (" + std::to_string(alive.size()) + ").";
+                return false;
+            }
+            outKlassMethodCountOff = alive.front();
+        }
+
+        // ConstMethod::_flags (optional best-effort with strict tail validation)
+        outCmFlagsOff = 0;
+        for (std::uint32_t fo = 8; fo < outCmCodeOff; fo += 2) {
+            if (fo == outCmParamsOff || fo == outCmSizeWordsOff || fo == outCmSizeWordsOff + 2) continue;
+            bool okAll = true;
+            std::size_t hasExc = 0;
+            std::size_t checked = 0;
+            for (std::uintptr_t m : sampleMethods) {
+                if (++checked > 250) break;
+                const auto cm = proc_.Read<std::uintptr_t>(m + outMethodCmOff, true).value_or(0);
+                if (cm == 0) continue;
+                const auto mf = proc_.Read<std::uint16_t>(cm + fo, true);
+                const auto sw = proc_.Read<std::uint32_t>(cm + outCmSizeWordsOff, true);
+                if (!mf.has_value() || !sw.has_value() || (*mf & ~0x0FFFU) != 0) { okAll = false; break; }
+                if ((*mf & 8U) != 0) {
+                    const std::uint32_t bytes = *sw * 8U;
+                    std::uint32_t annCount = 0;
+                    for (std::uint32_t b = 0x80; b <= 0x400; b <<= 1) if (*mf & b) ++annCount;
+                    std::uintptr_t end = cm + bytes - 8ULL * annCount - 2;
+                    if (*mf & 0x10U) end -= 2;
+                    if (*mf & 0x20U) {
+                        const auto pc = proc_.Read<std::uint16_t>(end, true).value_or(0xFFFFU);
+                        if (pc > 255) { okAll = false; break; }
+                        end -= 4ULL * pc + 2;
+                    }
+                    if (*mf & 0x02U) {
+                        const auto cc = proc_.Read<std::uint16_t>(end, true).value_or(0xFFFFU);
+                        if (cc > 255) { okAll = false; break; }
+                        end -= 2ULL * cc + 2;
+                    }
+                    const auto ec = proc_.Read<std::uint16_t>(end, true).value_or(0);
+                    const std::uintptr_t start = end - 8ULL * ec;
+                    if (ec == 0 || ec > 256 || start < cm + outCmCodeOff) { okAll = false; break; }
+                    const std::uint32_t codeSpan = static_cast<std::uint32_t>(start - (cm + outCmCodeOff));
+                    const auto mCp = proc_.Read<std::uintptr_t>(cm + outCmConstOff, true).value_or(0);
+                    const auto mTags = (mCp != 0) ? proc_.Read<std::uintptr_t>(mCp + cp.tagsOff, true).value_or(0) : 0;
+                    const auto mCpLen = (mTags != 0) ? proc_.Read<std::uint32_t>(mTags, true).value_or(0) : 0;
+                    for (std::uint16_t ei = 0; ei < ec; ++ei) {
+                        std::uint16_t h[4]{};
+                        if (!proc_.ReadCached(start + 8ULL * ei, h, sizeof(h)) ||
+                            h[0] >= h[1] || h[1] > codeSpan || h[2] >= codeSpan ||
+                            (mCpLen > 0 && h[3] >= mCpLen)) {
+                            okAll = false;
+                            break;
+                        }
+                    }
+                    if (!okAll) break;
+                    ++hasExc;
+                }
+            }
+            if (okAll && hasExc > 0) {
+                outCmFlagsOff = fo;
+                break;
+            }
+        }
+
+        // Method entry points & nmethod* (best-effort)
+        outMethodI2iOff = 0;
+        outMethodInterpOff = 0;
+        outMethodCompOff = 0;
+        outMethodCodeOff = 0;
+        {
+            std::vector<std::uintptr_t> linked;
+            for (std::uintptr_t m : sampleMethods) {
+                std::size_t codeWords = 0;
+                for (std::uint32_t o = 8; o < 0x60; o += 8) {
+                    const auto v = proc_.Read<std::uintptr_t>(m + o, true).value_or(0);
+                    if (IsExecutableVa(v)) ++codeWords;
+                }
+                if (codeWords >= 3) linked.push_back(m);
+                if (linked.size() >= 180) break;
+            }
+            if (linked.size() >= 30) {
+                std::vector<std::uint32_t> codeOffs;
+                std::unordered_map<std::uint32_t, std::size_t> distinctVals;
+                for (std::uint32_t o = 8; o < 0x60; o += 8) {
+                    if (o == outMethodCmOff || o == (outMethodFlagsOff & ~7U)) continue;
+                    std::unordered_set<std::uintptr_t> vals;
+                    bool allExec = true;
+                    for (std::uintptr_t m : linked) {
+                        const auto v = proc_.Read<std::uintptr_t>(m + o, true).value_or(0);
+                        if (!IsExecutableVa(v)) { allExec = false; break; }
+                        vals.insert(v);
+                    }
+                    if (allExec) {
+                        codeOffs.push_back(o);
+                        distinctVals[o] = vals.size();
+                    }
+                }
+                if (codeOffs.size() >= 3) {
+                    auto minIt = std::min_element(distinctVals.begin(), distinctVals.end(), [](const auto& a, const auto& b) {
+                        return a.second < b.second;
+                    });
+                    if (minIt->second <= 64) {
+                        outMethodI2iOff = minIt->first;
+                        for (std::uint32_t o : codeOffs) {
+                            if (o == outMethodI2iOff) continue;
+                            std::size_t same = 0;
+                            for (std::uintptr_t m : linked) {
+                                if (proc_.Read<std::uintptr_t>(m + o, true).value_or(0) ==
+                                    proc_.Read<std::uintptr_t>(m + outMethodI2iOff, true).value_or(1)) {
+                                    ++same;
+                                }
+                            }
+                            if (same * 2 >= linked.size() && outMethodInterpOff == 0) outMethodInterpOff = o;
+                            else if (same == 0 && outMethodCompOff == 0) outMethodCompOff = o;
+                        }
+                        if (outMethodCompOff != 0 && outMethodInterpOff != 0) {
+                            for (std::uint32_t o = 8; o < 0x60; o += 8) {
+                                if (o == outMethodCmOff || o == outMethodI2iOff ||
+                                    o == outMethodInterpOff || o == outMethodCompOff) continue;
+                                std::size_t nonZero = 0;
+                                bool ok = true;
+                                for (std::uintptr_t m : linked) {
+                                    const auto v = proc_.Read<std::uintptr_t>(m + o, true).value_or(0);
+                                    if (v == 0) continue;
+                                    const auto comp = proc_.Read<std::uintptr_t>(m + outMethodCompOff, true).value_or(0);
+                                    const auto interp = proc_.Read<std::uintptr_t>(m + outMethodInterpOff, true).value_or(0);
+                                    const auto i2i = proc_.Read<std::uintptr_t>(m + outMethodI2iOff, true).value_or(0);
+                                    if (!(v < comp && comp - v < 0x10000ULL && interp != i2i)) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    ++nonZero;
+                                }
+                                if (ok && nonZero > 0) {
+                                    outMethodCodeOff = o;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         return true;
     }
@@ -1318,6 +1828,7 @@ void SaveLayoutCache(const std::string& path, const JvmLayout& L) {
         << "  \"klass_super\": " << L.klassSuper << ",\n"
         << "  \"klass_array_element\": " << L.klassArrayElement << ",\n"
         << "  \"klass_field_count\": " << L.klassFieldCount << ",\n"
+        << "  \"klass_method_count\": " << L.klassMethodCount << ",\n"
         << "  \"mirror_klass\": " << L.mirrorKlass << ",\n"
         << "  \"mirror_name\": " << L.mirrorName << ",\n"
         << "  \"mirror_class_loader\": " << L.mirrorClassLoader << ",\n"
@@ -1333,12 +1844,23 @@ void SaveLayoutCache(const std::string& path, const JvmLayout& L) {
         << "  \"cp_ref_map\": " << L.cpRefMap << ",\n"
         << "  \"cp_utf8_tag\": " << L.cpUtf8Tag << ",\n"
         << "  \"symbol_header\": " << L.symbolHeader << ",\n"
+        << "  \"slot_klass_name\": " << L.slotKlassName << ",\n"
         << "  \"slot_constant_pool\": " << L.slotConstantPool << ",\n"
         << "  \"slot_field_array\": " << L.slotFieldArray << ",\n"
         << "  \"slot_method_array\": " << L.slotMethodArray << ",\n"
+        << "  \"slot_method_print\": " << L.slotMethodPrint << ",\n"
+        << "  \"method_name_decoder_rva\": " << L.methodNameDecoderRva << ",\n"
+        << "  \"method_sig_decoder_rva\": " << L.methodSigDecoderRva << ",\n"
         << "  \"method_const_method\": " << L.methodConstMethod << ",\n"
+        << "  \"method_flags\": " << L.methodFlags << ",\n"
+        << "  \"method_i2i_entry\": " << L.methodI2iEntry << ",\n"
+        << "  \"method_interpreted_entry\": " << L.methodInterpretedEntry << ",\n"
+        << "  \"method_compiled_entry\": " << L.methodCompiledEntry << ",\n"
+        << "  \"method_code\": " << L.methodCode << ",\n"
         << "  \"cm_constants\": " << L.cmConstants << ",\n"
         << "  \"cm_size_words\": " << L.cmSizeWords << ",\n"
+        << "  \"cm_size_of_parameters\": " << L.cmSizeOfParameters << ",\n"
+        << "  \"cm_flags\": " << L.cmFlags << ",\n"
         << "  \"cm_code_offset\": " << L.cmCodeOffset << ",\n"
         << "  \"field_stride\": " << L.fieldStride << ",\n"
         << "  \"field_flags\": " << L.fieldFlags << ",\n"
@@ -1386,7 +1908,7 @@ bool TryLoadLayoutCache(const std::string& path, const std::string& expectedSha,
     out = JvmLayout{};
     out.jvmSha256 = expectedSha;
     std::uint64_t csStart = 0;
-    bool ok = getU32("version", out.version) && out.version == 3 &&
+    bool ok = getU32("version", out.version) && out.version == 4 &&
         getU32("narrow_shift", out.narrowShift) &&
         getU32("klass_next", out.klassNext) &&
         getU32("klass_loader_data", out.klassLoaderData) &&
@@ -1394,6 +1916,7 @@ bool TryLoadLayoutCache(const std::string& path, const std::string& expectedSha,
         getU32("klass_super", out.klassSuper) &&
         getU32("klass_array_element", out.klassArrayElement) &&
         getU32("klass_field_count", out.klassFieldCount) &&
+        getU32("klass_method_count", out.klassMethodCount) &&
         getU32("mirror_klass", out.mirrorKlass) &&
         getU32("mirror_name", out.mirrorName) &&
         getU32("mirror_class_loader", out.mirrorClassLoader) &&
@@ -1411,9 +1934,13 @@ bool TryLoadLayoutCache(const std::string& path, const std::string& expectedSha,
         getU32("slot_constant_pool", out.slotConstantPool) &&
         getU32("slot_field_array", out.slotFieldArray) &&
         getU32("slot_method_array", out.slotMethodArray) &&
+        getU32("method_name_decoder_rva", out.methodNameDecoderRva) &&
+        getU32("method_sig_decoder_rva", out.methodSigDecoderRva) &&
         getU32("method_const_method", out.methodConstMethod) &&
+        getU32("method_flags", out.methodFlags) &&
         getU32("cm_constants", out.cmConstants) &&
         getU32("cm_size_words", out.cmSizeWords) &&
+        getU32("cm_size_of_parameters", out.cmSizeOfParameters) &&
         getU32("cm_code_offset", out.cmCodeOffset) &&
         getU32("field_stride", out.fieldStride) &&
         getU32("field_flags", out.fieldFlags) &&
@@ -1422,6 +1949,13 @@ bool TryLoadLayoutCache(const std::string& path, const std::string& expectedSha,
         getU32("field_offset", out.fieldOffset) &&
         getU32("field_initval", out.fieldInitval);
     (void)getU32("cp_ref_map", out.cpRefMap);
+    (void)getU32("slot_klass_name", out.slotKlassName);
+    (void)getU32("slot_method_print", out.slotMethodPrint);
+    (void)getU32("method_i2i_entry", out.methodI2iEntry);
+    (void)getU32("method_interpreted_entry", out.methodInterpretedEntry);
+    (void)getU32("method_compiled_entry", out.methodCompiledEntry);
+    (void)getU32("method_code", out.methodCode);
+    (void)getU32("cm_flags", out.cmFlags);
     if (getU64("class_space_start", csStart)) {
         out.classSpaceStart = static_cast<std::uintptr_t>(csStart);
     }
@@ -1482,20 +2016,25 @@ void PrintJvmLayout(const JvmLayout& L) {
         "  klass_mirror        = 0x%X\n"
         "  klass_super         = 0x%X\n"
         "  klass_array_element = 0x%X\n"
-        "  klass_field_count   = 0x%X\n"
+        "  klass_field_count   = 0x%X  klass_method_count=0x%X\n"
         "  mirror_klass        = 0x%X  mirror_name=0x%X  mirror_loader=0x%X\n"
         "  string_value        = 0x%X  string_coder=0x%X\n"
         "  loader_data_classes = 0x%X  class_loader_data=0x%X  class_loader_scl=0x%X\n"
-        "  cp_tags             = 0x%X  cp_holder=0x%X  cp_symbols=0x%X  cp_cache=0x%X  utf8_tag=%u  sym_hdr=%u\n"
-        "  slots               = cp:%u  fields:%u  methods:%u\n"
-        "  method_cm           = 0x%X  cm_const=0x%X  cm_words=0x%X  cm_code=0x%X\n"
+        "  cp_tags             = 0x%X  cp_holder=0x%X  cp_symbols=0x%X  cp_cache=0x%X  cp_ref_map=0x%X  utf8_tag=%u  sym_hdr=%u\n"
+        "  slots               = cp:%u  fields:%u  methods:%u  kname:%u  mprint:%u\n"
+        "  method_decoders     = name_rva:0x%X  sig_rva:0x%X\n"
+        "  method_offsets      = cm:0x%X  flags:0x%X  i2i:0x%X  interp:0x%X  comp:0x%X  code:0x%X\n"
+        "  const_method        = const:0x%X  words:0x%X  params:0x%X  flags:0x%X  code:0x%X\n"
         "  field_info          = stride:%u flags:%u name:%u sig:%u offset:%u initval:%u\n",
-        L.narrowShift, L.klassNext, L.klassLoaderData, L.klassMirror, L.klassSuper, L.klassArrayElement, L.klassFieldCount,
+        L.narrowShift, L.klassNext, L.klassLoaderData, L.klassMirror, L.klassSuper, L.klassArrayElement,
+        L.klassFieldCount, L.klassMethodCount,
         L.mirrorKlass, L.mirrorName, L.mirrorClassLoader, L.stringValue, L.stringCoder,
         L.loaderDataClasses, L.classLoaderData, L.classLoaderScl,
-        L.cpTags, L.cpHolder, L.cpSymbols, L.cpCache, L.cpUtf8Tag, L.symbolHeader,
-        L.slotConstantPool, L.slotFieldArray, L.slotMethodArray,
-        L.methodConstMethod, L.cmConstants, L.cmSizeWords, L.cmCodeOffset,
+        L.cpTags, L.cpHolder, L.cpSymbols, L.cpCache, L.cpRefMap, L.cpUtf8Tag, L.symbolHeader,
+        L.slotConstantPool, L.slotFieldArray, L.slotMethodArray, L.slotKlassName, L.slotMethodPrint,
+        L.methodNameDecoderRva, L.methodSigDecoderRva,
+        L.methodConstMethod, L.methodFlags, L.methodI2iEntry, L.methodInterpretedEntry, L.methodCompiledEntry, L.methodCode,
+        L.cmConstants, L.cmSizeWords, L.cmSizeOfParameters, L.cmFlags, L.cmCodeOffset,
         L.fieldStride, L.fieldFlags, L.fieldName, L.fieldSignature, L.fieldOffset, L.fieldInitval
     );
 }

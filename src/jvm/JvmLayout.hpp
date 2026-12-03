@@ -11,7 +11,7 @@ class RemoteEmulator;
 // Zero-hardcoded HotSpot runtime layout measured dynamically from live process invariants.
 struct JvmLayout {
     std::string jvmSha256;
-    std::uint32_t version = 3;
+    std::uint32_t version = 4;
 
     std::uint32_t narrowShift = 3;
 
@@ -21,6 +21,7 @@ struct JvmLayout {
     std::uint32_t klassSuper = 0;
     std::uint32_t klassArrayElement = 0;
     std::uint32_t klassFieldCount = 0;
+    std::uint32_t klassMethodCount = 0;
 
     std::uint32_t mirrorKlass = 0;
     std::uint32_t mirrorName = 0;
@@ -41,13 +42,25 @@ struct JvmLayout {
     std::uint32_t cpUtf8Tag = 0;
     std::uint32_t symbolHeader = 6;
 
+    std::uint32_t slotKlassName = 0;
     std::uint32_t slotConstantPool = 0;
     std::uint32_t slotFieldArray = 0;
     std::uint32_t slotMethodArray = 0;
+    std::uint32_t slotMethodPrint = 0;
 
+    std::uint32_t methodNameDecoderRva = 0;
+    std::uint32_t methodSigDecoderRva = 0;
     std::uint32_t methodConstMethod = 0;
+    std::uint32_t methodFlags = 0;
+    std::uint32_t methodI2iEntry = 0;
+    std::uint32_t methodInterpretedEntry = 0;
+    std::uint32_t methodCompiledEntry = 0;
+    std::uint32_t methodCode = 0;
+
     std::uint32_t cmConstants = 0;
     std::uint32_t cmSizeWords = 0;
+    std::uint32_t cmSizeOfParameters = 0;
+    std::uint32_t cmFlags = 0;
     std::uint32_t cmCodeOffset = 0;
 
     std::uint32_t fieldStride = 0;
@@ -64,7 +77,11 @@ struct JvmLayout {
         return klassMirror != 0 && mirrorKlass != 0 && klassSuper != 0 &&
                klassLoaderData != 0 && cpTags != 0 && cpSymbols != 0 &&
                fieldStride >= 6 && klassFieldCount != 0 && classLoaderScl != 0 &&
-               slotMethodArray != 0 && methodConstMethod != 0 && cmConstants != 0 && cmCodeOffset != 0;
+               slotMethodArray != 0 && klassMethodCount != 0 &&
+               methodConstMethod != 0 && methodFlags != 0 &&
+               methodNameDecoderRva != 0 && methodSigDecoderRva != 0 &&
+               cmConstants != 0 && cmSizeWords != 0 && cmSizeOfParameters != 0 &&
+               cmCodeOffset != 0;
     }
 };
 

@@ -19,6 +19,11 @@ class ProcessReader;
 using Regs15 = std::array<std::uint64_t, 15>;
 using StopPredicate = std::function<std::optional<std::uintptr_t>(const Regs15&)>;
 
+struct EmulatedCallSite {
+    std::uintptr_t target = 0;
+    std::uintptr_t rcx = 0;
+};
+
 // Local x86-64 Unicorn emulator backed on-demand by external ProcessReader pages.
 class RemoteEmulator {
 public:
@@ -39,6 +44,13 @@ public:
     [[nodiscard]] std::optional<std::uint64_t> EmulateCall(
         std::uintptr_t entry,
         std::uintptr_t rcx,
+        std::size_t maxInstructions = 25000
+    );
+
+    [[nodiscard]] std::vector<EmulatedCallSite> TraceCalls(
+        std::uintptr_t entry,
+        std::uintptr_t rcx,
+        bool passDummyStreamInRdx = true,
         std::size_t maxInstructions = 25000
     );
 

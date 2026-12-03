@@ -1,16 +1,19 @@
 # sz_dumper
 
-Внешний универсальный CLI-дампер и поведенческий рантайм-резолвер JVM для STALZONE на C++20 (Windows x64, без GUI и без захардкоженных оффсетов/RVA).
+Внешний универсальный CLI-дампер и гибридный рантайм + статический резолвер JVM SDK для STALZONE на C++20 (Windows x64, без GUI и без захардкоженных оффсетов/RVA).
 
-Все структуры HotSpot измеряются на живом процессе через эмуляцию в Unicorn 2.1.4 и кэшируются по SHA-256 `jvm.dll`, а игровые классы, шифрованные координаты, телеметрия и матрицы восстанавливаются динамически из байткода, пула констант и JIT-кода.
+Все структуры HotSpot (включая динамический поиск декодеров имён и сигнатур `Method`/`ConstMethod`) измеряются на живом процессе через эмуляцию в Unicorn 2.1.4 и кэшируются по SHA-256 `jvm.dll`, а игровые классы, методы, поля (включая holder-цепочки), кодеки координат и матрицы восстанавливаются одновременно из живой кучи/JIT и перекрёстного статического графа байткода.
 
 ## Возможности
 
-- **Dynamic HotSpot Layout:** автоматическое определение `narrow_shift`, смещений `Klass` / `oop` / `ConstantPool` / `ConstantPoolCache` / `Method` / `ConstMethod` / `FieldInfo` под любую сборку `jvm.dll`.
-- **String Decryptor & Opcode Learning:** поиск расшифрованной таблицы строк в куче, чтение `String` (`coder=0` Latin-1 и `coder=1` UTF-16LE с суррогатными парами -> UTF-8) и обучение опкодов байткода на живых вызовах.
-- **Авто-расшифровка координат `Entity` (`posX`, `posY`, `posZ`):** эмуляция JIT-геттеров `Entity` в Unicorn и символьный анализ конвейеров `add`/`sub`/`xor`/`rol`/`ror` с мульти-сущностной проверкой по объектам `World`.
-- **Телеметрия игрока и мира:** `Minecraft`, `LocalPlayer`, `EntityPlayer` (реальный никнейм), `LivingEntity` (`DataEntry -> Float` здоровье), `LivingBase` (`yaw`/`pitch`), контейнеры `World` (`[arr, size, keys]`).
-- **Авто-раскладка `Matrix4f` `[m00..m33]`:** восстановление всех 16 оффсетов column-major без хардкода и семантическая классификация статических матриц (`ViewMatrix`, `PerspectiveProjection`, `ObliqueProjection`, `GuiOrtho`, `Transform`, `Rotation`).
+- **Dynamic HotSpot Layout (`v4`) + All-ClassLoader Discovery:** автоматическое определение `narrow_shift`, `Klass` / `oop` / `ConstantPool` / `ConstantPoolCache` / `Method` / `ConstMethod` (декодеры `name`/`sig` находятся через эмуляцию без RVA), сбор классов по **всем `ClassLoaderData`** (`Bootstrap`, `SystemClassLoader` и динамические/временные child-лоадеры) с режимом добора `--collect`.
+- **Live Bytecode & ConstantPool Decoder:** декодирование перестановленных живых опкодов байткода STALZONE (`ConstMethod`), quickened `ConstantPoolCache` и `resolved_references`, работающее даже до JIT-компиляции и до входа в мир.
+- **Hybrid Static + Runtime Resolvers:** объединение живого обхода кучи/JIT и перекрёстного статического графа байткода (с полем `variants[]` в JSON-отчёте):
+  - **Core & World:** `Minecraft` (`instance`, `getInstance`, `player`, `getPlayer`, `world`, `getWorld`), `LocalPlayer`, `WorldClient`, `World` (`players`, `getPlayerByName`, `rayTraceBlocks*`, контейнеры), `EntityPlayer` (`name`, `getName`), `LivingEntity` (`getHealth`, `healthEntry`, `DataEntry`, `canSeeEntity`), `LivingBase`, `EntityBase`, `Entity`.
+  - **Coordinates:** `Entity.rawX` / `Entity.rawY` (при прямом или одноуровневом доступе) + `Entity.xorCoordKey`, JIT + статический ALU-анализ, `Vector3d`.
+  - **Matrices & Camera:** `Matrix4f` (`m00..m33`), `ProjectionStack.current`, `ModelViewStack.current`, `ViewCapture.viewProjection`, `LivingBase.yaw` и геттеры `getYaw`/`getPrevYaw`/`getPitch`/`getPrevPitch`/`getEyeHeight`.
+  - **Visibility, Factions & Skeleton/Animation:** `Raycast` (`hasLineOfSight*`, `canSeeEntity`, `SEEK_ONLY`), `BlockRayHit`, `PlayerPartyComponent`, `PlayerAllianceComponent`, `Alliance` (`id`, `color`, `getRelation`), `Npc` (`factionInfo`, `NpcFactionDefinition`, `NpcFactionInfo`), `Skeleton`, `SkeletonState`, `Bone`, `Vector3f`, `Quaternionf`, `AnimationContext` (`skeleton`, `skeletonState`), `DynamicAnimationContext`, `PlayerAnimationLookup`, `PlayerAnimation`, `CharacterAnimation`, `BodyModel` (`isReady`, `getController`, `controller`), `CharacterAnimationController` (`getContext`), `Mutant`, `EntityPositionSource`, `MutantBonePositionSource`, `ItemAnimationHandler`, `SkeletonDebugRenderer`.
+- **SDK Exports:** подробный `sz_dump.txt`, машиночитаемый `sz_dump_report.json` (с `sdk_classes`, `sdk_methods`, `sdk_fields`, `variants[]`, `dynamic_classes`) и готовый C++20 header `sz_sdk.hpp` (`--out-hpp`).
 
 ## Сборка из исходников
 
@@ -32,23 +35,27 @@ cmake --build build -j 8
 1. Запустите STALZONE (`stalzonew.exe` / `stalzone.exe`).
 2. Запустите `sz_dumper.exe` — процесс игры и `jvm.dll` определяются автоматически.
 3. Рядом с `sz_dumper.exe` создадутся отчёты:
-   - `sz_dump.txt` — подробный текстовый отчёт (layout HotSpot, классы, поля, кодеки координат, телеметрия, раскладка `Matrix4f`, список сущностей с координатами и матрицы).
-   - `sz_dump_report.json` — машиночитаемый JSON.
+   - `sz_dump.txt` — подробный текстовый отчёт (layout HotSpot, SDK-классы/методы/поля, варианты, кодеки координат, телеметрия, раскладка `Matrix4f`, матрицы, динамические классы).
+   - `sz_dump_report.json` — машиночитаемый JSON (`sdk_classes`, `sdk_methods`, `sdk_fields`, `variants[]`, `dynamic_classes`).
+   - `sz_sdk.hpp` — готовый C++20 заголовок с оффсетами и именами для внешнего ридера.
    - `jvm_layout_cache.json` — кэш измеренного layout по SHA-256 `jvm.dll`.
 
 ```text
 --proc <name.exe>     Указать имя процесса вручную (по умолчанию автопоиск stalzonew.exe / stalzone.exe / jvm.dll)
 --pid <pid>           Подключиться по PID (dec или hex)
---classes [substr]    Список загруженных классов SystemClassLoader (с опциональным фильтром)
---class <name>        Подробный дамп класса (SuperChain, CP strings, объявленные поля)
+--classes [substr]    Список всех загруженных классов по всем ClassLoaderData (с фильтром и тегом [sys]/[dyn]/[boot])
+--class <name>        Подробный дамп класса (SuperChain, CP strings, поля, декодированные методы и вызовы)
 --obj <hex[,hex..]>   Инспекция живых JVM-объектов по VA в куче (классы, поля, вложенные объекты, массивы)
 --grep <substr>       Поиск подстроки в ConstantPool всех загруженных классов
 --strings [path]      Сохранить всю расшифрованную таблицу строк (по умолчанию sz_strings.txt)
+--collect [sec]       Сбор динамически/временно подгружаемых классов за N сек (по умолчанию 5s)
+--collect-cache <p>   Файл накопительного кэша динамических классов (по умолчанию sz_collect_cache.txt)
 --watch               Живой мониторинг XYZ / Yaw-Pitch / HP / Entities / ViewMatrix в одной строке консоли
 --cache <path>        Путь к JSON-кэшу layout (по умолчанию jvm_layout_cache.json)
 --no-cache            Перемерить HotSpot layout заново без использования кэша
 --out <path>          Путь для JSON-отчёта (по умолчанию sz_dump_report.json)
 --out-txt <path>      Путь для текстового отчёта (по умолчанию sz_dump.txt)
+--out-hpp <path>      Путь для C++20 SDK-хедера (по умолчанию sz_sdk.hpp)
 --no-report           Не записывать файлы отчётов
 --quiet               Минимальный вывод в консоль
 -h, --help            Показать справку

@@ -34,6 +34,20 @@ namespace {
     return s.substr(i + 1, s.size() - i - 2).find_first_of(".;[") == std::string_view::npos;
 }
 
+[[nodiscard]] const char* PrimitiveArrayDescriptor(std::uint32_t basicType) noexcept {
+    switch (basicType) {
+    case 4: return "[Z";
+    case 5: return "[C";
+    case 6: return "[F";
+    case 7: return "[D";
+    case 8: return "[B";
+    case 9: return "[S";
+    case 10: return "[I";
+    case 11: return "[J";
+    default: return nullptr;
+    }
+}
+
 } // namespace
 
 JvmRuntime::JvmRuntime(const ProcessReader& proc, RemoteEmulator& emu, const JvmLayout& layout) noexcept
@@ -109,21 +123,57 @@ std::optional<std::string> JvmRuntime::ReadJavaString(std::uintptr_t strObjVa) c
     return out;
 }
 
+void JvmRuntime::IndexLoadedClass(LoadedClass cls) {
+    const std::size_t idx = classes_.size();
+    const std::string name = cls.internalName;
+    const std::uintptr_t kva = cls.klassVa;
+    const bool isSys = cls.isSystemLoader;
+    const bool isBoot = cls.isBootstrap;
+    classes_.push_back(std::move(cls));
+    byKlassVa_[kva] = idx;
+    byNameAll_[name].push_back(idx);
+
+    const auto it = byName_.find(name);
+    if (it == byName_.end()) {
+        byName_[name] = idx;
+    } else {
+        const auto& prev = classes_[it->second];
+        // Prefer SystemClassLoader > non-bootstrap dynamic loader > bootstrap
+        const int prevRank = prev.isSystemLoader ? 3 : (!prev.isBootstrap ? 2 : 1);
+        const int curRank = isSys ? 3 : (!isBoot ? 2 : 1);
+        if (curRank > prevRank) {
+            it->second = idx;
+        }
+    }
+}
+
 bool JvmRuntime::Initialize(std::string& outError) {
     classes_.clear();
     byName_.clear();
+    byNameAll_.clear();
     byKlassVa_.clear();
+    cpCache_.clear();
+    cpDataCache_.clear();
+    fieldsCache_.clear();
+    methodsCache_.clear();
+    methodsHaveBytecode_.clear();
+    extraKlassNames_.clear();
 
     const auto jvmOpt = proc_.FindModule("jvm.dll");
     if (!jvmOpt.has_value() || jvmOpt->rdataStart == 0) {
         outError = "jvm.dll .rdata unavailable during JvmRuntime init.";
         return false;
     }
+    jvmBase_ = jvmOpt->base;
+    jvmEnd_ = jvmOpt->base + jvmOpt->imageSize;
+    jvmRdataStart_ = jvmOpt->rdataStart;
+    jvmRdataEnd_ = jvmOpt->rdataEnd;
 
-    // Find java.lang.ClassLoader mirror inside compressed class space
+    // Locate compressed class space & java.lang.ClassLoader + java.lang.Object CLDs
     std::uintptr_t clKlass = 0;
+    std::uintptr_t objKlass = 0;
     const auto regions = proc_.QueryRegions(0, 1ULL << 35);
-    for (std::size_t i = 0; i < regions.size() && clKlass == 0; ++i) {
+    for (std::size_t i = 0; i < regions.size(); ++i) {
         const auto& r = regions[i];
         if (r.type != MEM_PRIVATE || r.allocBase != r.base) continue;
         std::uintptr_t resEnd = r.End();
@@ -133,6 +183,7 @@ bool JvmRuntime::Initialize(std::string& outError) {
             ++j;
         }
         if ((resEnd - r.allocBase) != (1ULL << 30)) { i = j - 1; continue; }
+        if (L_.classSpaceStart == 0) L_.classSpaceStart = r.allocBase;
 
         const auto& first = regions[i];
         if (first.IsCommittedReadable()) {
@@ -142,7 +193,7 @@ bool JvmRuntime::Initialize(std::string& outError) {
                 for (std::size_t off = 0; off + L_.klassMirror + 8 <= buf.size(); off += 8) {
                     std::uint64_t vt = 0;
                     std::memcpy(&vt, buf.data() + off, 8);
-                    if (vt < jvmOpt->rdataStart || vt >= jvmOpt->rdataEnd) continue;
+                    if (vt < jvmRdataStart_ || vt >= jvmRdataEnd_) continue;
                     std::int32_t lh = 0;
                     std::memcpy(&lh, buf.data() + off + 8, 4);
                     if (lh <= 0) continue;
@@ -152,14 +203,16 @@ bool JvmRuntime::Initialize(std::string& outError) {
                     const auto back = proc_.Read<std::uint64_t>(mirror + L_.mirrorKlass, true);
                     if (!back.has_value() || *back != first.base + off) continue;
                     const auto nm = ReadMirrorName(static_cast<std::uintptr_t>(mirror));
-                    if (nm.has_value() && *nm == "java.lang.ClassLoader") {
-                        clKlass = first.base + off;
-                        break;
+                    if (nm.has_value()) {
+                        if (*nm == "java.lang.ClassLoader") clKlass = first.base + off;
+                        else if (*nm == "java.lang.Object") objKlass = first.base + off;
                     }
+                    if (clKlass != 0 && objKlass != 0) break;
                 }
             }
         }
         i = j - 1;
+        if (clKlass != 0) break;
     }
 
     if (clKlass == 0) {
@@ -179,73 +232,156 @@ bool JvmRuntime::Initialize(std::string& outError) {
         outError = "ClassLoaderData* for SystemClassLoader is null.";
         return false;
     }
-    const std::uintptr_t cld = *cldOpt;
-    const auto headOpt = proc_.Read<std::uintptr_t>(cld + L_.loaderDataClasses, false);
-    if (!headOpt.has_value() || *headOpt == 0) {
-        outError = "ClassLoaderData classes list head is null.";
-        return false;
+    sysCld_ = *cldOpt;
+    bootCld_ = (objKlass != 0)
+        ? proc_.Read<std::uintptr_t>(objKlass + L_.klassLoaderData, true).value_or(0)
+        : proc_.Read<std::uintptr_t>(clKlass + L_.klassLoaderData, true).value_or(0);
+
+    (void)RefreshClasses(nullptr);
+    return !classes_.empty();
+}
+
+std::size_t JvmRuntime::RefreshClasses(std::vector<LoadedClass>* outNewlyAdded) {
+    if (outNewlyAdded != nullptr) outNewlyAdded->clear();
+    if (jvmRdataStart_ == 0 || L_.classSpaceStart == 0) return 0;
+
+    // 1. Discover every committed Klass* across all ClassLoaders in 1GB compressed class space
+    //    AND collect every unique ClassLoaderData*.
+    std::unordered_map<std::uintptr_t, std::uintptr_t> discoveredKlasses; // klassVa -> cld
+    std::unordered_set<std::uintptr_t> clds;
+    if (sysCld_ != 0) clds.insert(sysCld_);
+    if (bootCld_ != 0) clds.insert(bootCld_);
+
+    const std::size_t minSpan = (std::max<std::size_t>)({ L_.klassMirror, L_.klassLoaderData, L_.klassNext, L_.klassArrayElement }) + 8;
+    const auto regions = proc_.QueryRegions(L_.classSpaceStart, L_.classSpaceStart + (1ULL << 30));
+    for (const auto& r : regions) {
+        if (!r.IsCommittedReadable() || r.size < minSpan) continue;
+        std::vector<std::uint8_t> buf(r.size);
+        if (!proc_.ReadRaw(r.base, buf.data(), buf.size())) continue;
+        const std::size_t maxOff = buf.size() - minSpan;
+        for (std::size_t off = 0; off <= maxOff; off += 8) {
+            std::uint64_t vt = 0;
+            std::memcpy(&vt, buf.data() + off, 8);
+            if (vt < jvmRdataStart_ || vt >= jvmRdataEnd_) continue;
+            std::int32_t lh = 0;
+            std::memcpy(&lh, buf.data() + off + 8, 4);
+            if (lh == 0 || lh >= (1 << 20)) continue;
+            std::uint64_t mirror = 0;
+            std::memcpy(&mirror, buf.data() + off + L_.klassMirror, 8);
+            if (mirror == 0 || (mirror & 7ULL) != 0 || mirror >= (1ULL << 35)) continue;
+            const auto back = proc_.Read<std::uint64_t>(mirror + L_.mirrorKlass, true);
+            if (!back.has_value() || *back != r.base + off) continue;
+
+            const std::uintptr_t kva = r.base + off;
+            std::uintptr_t cld = 0;
+            std::memcpy(&cld, buf.data() + off + L_.klassLoaderData, 8);
+            if (cld >= (1ULL << 20)) clds.insert(cld);
+            discoveredKlasses.emplace(kva, cld);
+        }
     }
 
-    std::unordered_map<std::uintptr_t, std::string> names;
-    std::unordered_map<std::uintptr_t, std::uintptr_t> arrElems;
-    std::unordered_set<std::uintptr_t> seen;
+    // 2. Also walk each ClassLoaderData::_klasses linked list in case a Klass lies outside committed chunk scan timing
+    for (std::uintptr_t cld : clds) {
+        const auto headOpt = proc_.Read<std::uintptr_t>(cld + L_.loaderDataClasses, false);
+        if (!headOpt.has_value() || *headOpt == 0) continue;
+        std::uintptr_t cur = *headOpt;
+        std::size_t steps = 0;
+        std::unordered_set<std::uintptr_t> chainSeen;
+        while (cur != 0 && steps++ < 150000 && chainSeen.insert(cur).second) {
+            const auto ownerOpt = proc_.Read<std::uintptr_t>(cur + L_.klassLoaderData, true);
+            const auto nextOpt = proc_.Read<std::uintptr_t>(cur + L_.klassNext, true);
+            if (!ownerOpt.has_value() || *ownerOpt != cld || !nextOpt.has_value()) break;
+            discoveredKlasses.emplace(cur, cld);
+            cur = *nextOpt;
+        }
+    }
 
-    std::uintptr_t cur = *headOpt;
-    while (cur != 0) {
-        if (!seen.insert(cur).second) {
-            outError = "Cycle detected in ClassLoaderData Klass list.";
-            return false;
-        }
-        const auto lhOpt = proc_.Read<std::int32_t>(cur + 8, true);
-        const auto ownerOpt = proc_.Read<std::uintptr_t>(cur + L_.klassLoaderData, true);
-        const auto mirror = ReadMirrorVa(cur);
-        const auto nextOpt = proc_.Read<std::uintptr_t>(cur + L_.klassNext, true);
-        if (!lhOpt.has_value() || !ownerOpt.has_value() || *ownerOpt != cld || !nextOpt.has_value()) {
-            break;
-        }
-        if (mirror != 0) {
-            if (*lhOpt < 0) {
-                const auto elem = proc_.Read<std::uintptr_t>(cur + L_.klassArrayElement, true);
-                if (elem.has_value() && *elem != 0) arrElems.emplace(cur, *elem);
-            } else {
-                if (const auto nm = ReadMirrorName(mirror); nm.has_value()) {
-                    names.emplace(cur, NormalizeSlashName(*nm));
+    // 3. Collect newly discovered non-array and array Klasses
+    struct PendingArray { std::uintptr_t kva; std::uintptr_t cld; std::uintptr_t elem; };
+    std::vector<PendingArray> arrays;
+    std::unordered_map<std::uintptr_t, std::uintptr_t> arrElemsAll;
+    std::size_t addedCount = 0;
+
+    for (const auto& [kva, cld] : discoveredKlasses) {
+        const auto lhOpt = proc_.Read<std::int32_t>(kva + 8, true);
+        if (!lhOpt.has_value()) continue;
+        const std::int32_t lh = *lhOpt;
+        const std::uint32_t tag = static_cast<std::uint32_t>(lh) >> 30;
+        if (tag == 2) {
+            const auto elem = proc_.Read<std::uintptr_t>(kva + L_.klassArrayElement, true);
+            if (elem.has_value() && *elem != 0) {
+                arrElemsAll[kva] = *elem;
+                if (byKlassVa_.find(kva) == byKlassVa_.end()) {
+                    arrays.push_back(PendingArray{ kva, cld, *elem });
                 }
             }
+            continue;
         }
-        cur = *nextOpt;
+        if (byKlassVa_.find(kva) != byKlassVa_.end()) continue;
+
+        std::string internalName;
+        if (tag == 3) {
+            const char* prim = PrimitiveArrayDescriptor((static_cast<std::uint32_t>(lh) >> 8) & 0xFFU);
+            if (prim != nullptr) internalName = prim;
+        } else {
+            const std::uintptr_t mirror = ReadMirrorVa(kva);
+            if (mirror != 0) {
+                if (const auto nm = ReadMirrorName(mirror); nm.has_value() && !nm->empty()) {
+                    internalName = NormalizeSlashName(*nm);
+                }
+            }
+            if (internalName.empty() && L_.slotKlassName != 0) {
+                internalName = ReadKlassName(kva);
+            }
+        }
+        if (internalName.empty()) continue;
+
+        LoadedClass lc{};
+        lc.klassVa = kva;
+        lc.loaderDataVa = cld;
+        lc.internalName = std::move(internalName);
+        lc.isArray = (tag == 3);
+        lc.isSystemLoader = (cld != 0 && cld == sysCld_);
+        lc.isBootstrap = (cld != 0 && cld == bootCld_);
+        if (outNewlyAdded != nullptr) outNewlyAdded->push_back(lc);
+        IndexLoadedClass(std::move(lc));
+        ++addedCount;
     }
 
-    classes_.reserve(names.size() + arrElems.size());
-    for (const auto& [kva, nm] : names) {
-        const std::size_t idx = classes_.size();
-        classes_.push_back(LoadedClass{ kva, nm, false });
-        byName_[nm] = idx;
-        byKlassVa_[kva] = idx;
-    }
-    for (const auto& [kva, elemInit] : arrElems) {
-        std::uintptr_t e = elemInit;
+    for (const auto& pa : arrays) {
+        if (byKlassVa_.find(pa.kva) != byKlassVa_.end()) continue;
+        std::uintptr_t e = pa.elem;
         std::size_t dims = 1;
         while (dims < 32) {
-            const auto it = arrElems.find(e);
-            if (it == arrElems.end()) break;
+            const auto it = arrElemsAll.find(e);
+            if (it == arrElemsAll.end()) break;
             e = it->second;
             ++dims;
         }
-        const auto nit = names.find(e);
-        if (nit != names.end()) {
-            std::string full(dims, '[');
-            full.push_back('L');
-            full.append(nit->second);
-            full.push_back(';');
-            const std::size_t idx = classes_.size();
-            classes_.push_back(LoadedClass{ kva, full, true });
-            byName_[full] = idx;
-            byKlassVa_[kva] = idx;
+        std::string full;
+        if (const auto* base = FindClassByKlassVa(e); base != nullptr) {
+            full = std::string(dims, '[');
+            if (!base->internalName.empty() && base->internalName[0] == '[') {
+                full.append(base->internalName);
+            } else {
+                full.push_back('L');
+                full.append(base->internalName);
+                full.push_back(';');
+            }
         }
+        if (full.empty()) continue;
+        LoadedClass lc{};
+        lc.klassVa = pa.kva;
+        lc.loaderDataVa = pa.cld;
+        lc.internalName = std::move(full);
+        lc.isArray = true;
+        lc.isSystemLoader = (pa.cld != 0 && pa.cld == sysCld_);
+        lc.isBootstrap = (pa.cld != 0 && pa.cld == bootCld_);
+        if (outNewlyAdded != nullptr) outNewlyAdded->push_back(lc);
+        IndexLoadedClass(std::move(lc));
+        ++addedCount;
     }
-
-    return !classes_.empty();
+    return addedCount;
 }
 
 const LoadedClass* JvmRuntime::FindClass(std::string_view name) const noexcept {
@@ -254,9 +390,87 @@ const LoadedClass* JvmRuntime::FindClass(std::string_view name) const noexcept {
     return (it != byName_.end()) ? &classes_[it->second] : nullptr;
 }
 
+std::vector<const LoadedClass*> JvmRuntime::FindAllClasses(std::string_view name) const {
+    std::vector<const LoadedClass*> out;
+    const std::string key = NormalizeSlashName(name);
+    const auto it = byNameAll_.find(key);
+    if (it == byNameAll_.end()) return out;
+    out.reserve(it->second.size());
+    for (std::size_t idx : it->second) out.push_back(&classes_[idx]);
+    return out;
+}
+
 const LoadedClass* JvmRuntime::FindClassByKlassVa(std::uintptr_t klassVa) const noexcept {
     const auto it = byKlassVa_.find(klassVa);
     return (it != byKlassVa_.end()) ? &classes_[it->second] : nullptr;
+}
+
+std::string JvmRuntime::ReadKlassName(std::uintptr_t klassVa) {
+    if (klassVa == 0) return {};
+    if (const auto* lc = FindClassByKlassVa(klassVa); lc != nullptr) {
+        return lc->internalName;
+    }
+    if (const auto it = extraKlassNames_.find(klassVa); it != extraKlassNames_.end()) {
+        return it->second;
+    }
+    const auto lhOpt = proc_.Read<std::int32_t>(klassVa + 8, true);
+    if (lhOpt.has_value()) {
+        const std::uint32_t tag = static_cast<std::uint32_t>(*lhOpt) >> 30;
+        if (tag == 3) {
+            if (const char* prim = PrimitiveArrayDescriptor((static_cast<std::uint32_t>(*lhOpt) >> 8) & 0xFFU)) {
+                extraKlassNames_[klassVa] = prim;
+                return prim;
+            }
+        } else if (tag == 2) {
+            const auto elem = proc_.Read<std::uintptr_t>(klassVa + L_.klassArrayElement, true).value_or(0);
+            if (elem != 0 && elem != klassVa) {
+                const std::string elemName = ReadKlassName(elem);
+                if (!elemName.empty()) {
+                    std::string full = "[" + ((elemName[0] == '[') ? elemName : ("L" + elemName + ";"));
+                    extraKlassNames_[klassVa] = full;
+                    return full;
+                }
+            }
+        }
+    }
+    const std::uintptr_t mirror = ReadMirrorVa(klassVa);
+    if (mirror != 0) {
+        if (const auto nm = ReadMirrorName(mirror); nm.has_value() && !nm->empty()) {
+            std::string slash = NormalizeSlashName(*nm);
+            extraKlassNames_[klassVa] = slash;
+            return slash;
+        }
+    }
+    if (L_.slotKlassName != 0) {
+        const auto vt = proc_.Read<std::uintptr_t>(klassVa, true).value_or(0);
+        const auto ent = (vt != 0) ? proc_.Read<std::uintptr_t>(vt + 8ULL * L_.slotKlassName, true).value_or(0) : 0;
+        if (ent >= jvmBase_ && ent < jvmEnd_) {
+            std::string found;
+            auto stop = [&](const Regs15& regs) -> std::optional<std::uintptr_t> {
+                for (std::uint64_t v : regs) {
+                    if (v < 0x10000ULL || v >= (1ULL << 47) || (v & 1ULL) != 0) continue;
+                    const auto lenOpt = proc_.Read<std::uint16_t>(static_cast<std::uintptr_t>(v), true);
+                    if (!lenOpt.has_value() || *lenOpt == 0 || *lenOpt > 512U) continue;
+                    std::string txt(*lenOpt, '\0');
+                    if (!proc_.ReadCached(static_cast<std::uintptr_t>(v) + L_.symbolHeader, txt.data(), *lenOpt)) continue;
+                    bool ok = true;
+                    for (unsigned char c : txt) {
+                        if (c < 0x20 || c > 0x7E) { ok = false; break; }
+                    }
+                    if (ok && (txt.find('/') != std::string::npos || txt.find('[') != std::string::npos || IsIdentifierOrInternalName(txt))) {
+                        found = std::move(txt);
+                        return static_cast<std::uintptr_t>(v);
+                    }
+                }
+                return std::nullopt;
+            };
+            if (emu_.EmulateUntil(ent, klassVa, stop, false, 12000).has_value() && !found.empty()) {
+                extraKlassNames_[klassVa] = found;
+                return found;
+            }
+        }
+    }
+    return {};
 }
 
 std::uintptr_t JvmRuntime::ReadMirrorVa(std::uintptr_t klassVa) const noexcept {
@@ -496,6 +710,9 @@ std::optional<std::vector<std::uintptr_t>> JvmRuntime::ReadArraySlots(std::uintp
 }
 
 std::vector<std::uintptr_t> JvmRuntime::ReadClassMethodPtrs(std::uintptr_t klassVa) {
+    if (const auto it = methodPtrsCache_.find(klassVa); it != methodPtrsCache_.end()) {
+        return it->second;
+    }
     std::vector<std::uintptr_t> out;
     if (L_.slotMethodArray == 0 || L_.methodConstMethod == 0 || L_.cmCodeOffset == 0 || L_.cmSizeWords == 0) {
         return out;
@@ -541,6 +758,8 @@ std::vector<std::uintptr_t> JvmRuntime::ReadClassMethodPtrs(std::uintptr_t klass
     out.resize(*mCntOpt, 0);
     if (!proc_.ReadCached(*arrOpt + 8, out.data(), out.size() * sizeof(std::uintptr_t))) {
         out.clear();
+    } else {
+        methodPtrsCache_[klassVa] = out;
     }
     return out;
 }
@@ -791,6 +1010,333 @@ std::vector<std::uintptr_t> JvmRuntime::ReadListObjects(std::uintptr_t listObjVa
         curObj = *nextObj;
     }
     return {};
+}
+
+const ConstantPoolData* JvmRuntime::ReadConstantPoolData(std::uintptr_t klassVa) {
+    if (const auto it = cpDataCache_.find(klassVa); it != cpDataCache_.end()) {
+        return &it->second;
+    }
+    const auto poolOpt = GetConstantPool(klassVa);
+    if (!poolOpt.has_value()) return nullptr;
+    const std::uintptr_t pool = *poolOpt;
+
+    const auto tagBaseOpt = proc_.Read<std::uintptr_t>(pool + L_.cpTags, true);
+    if (!tagBaseOpt.has_value() || *tagBaseOpt == 0) return nullptr;
+    const auto lenOpt = proc_.Read<std::uint32_t>(*tagBaseOpt, true);
+    if (!lenOpt.has_value() || *lenOpt < 1 || *lenOpt > 0x10000U) return nullptr;
+
+    const std::uint32_t cpLen = *lenOpt;
+    ConstantPoolData data{};
+    data.poolVa = pool;
+    data.klassVa = klassVa;
+    data.length = cpLen;
+    data.tags.resize(cpLen);
+    data.slots.resize(cpLen);
+    if (!proc_.ReadCached(*tagBaseOpt + 4, data.tags.data(), data.tags.size()) ||
+        !proc_.ReadCached(pool + L_.cpSymbols, data.slots.data(), data.slots.size() * sizeof(std::uint64_t))) {
+        return nullptr;
+    }
+
+    auto readSymRaw = [&](std::uint64_t rawPtr) -> std::optional<std::string> {
+        if (rawPtr < 0x10000ULL || rawPtr >= (1ULL << 47)) return std::nullopt;
+        const std::uintptr_t symVa = static_cast<std::uintptr_t>(rawPtr & ~1ULL);
+        const auto slenOpt = proc_.Read<std::uint16_t>(symVa, true);
+        if (!slenOpt.has_value() || *slenOpt > 0x4000U) return std::nullopt;
+        if (*slenOpt == 0) return std::string{};
+        std::string text(*slenOpt, '\0');
+        if (!proc_.ReadCached(symVa + L_.symbolHeader, text.data(), *slenOpt)) return std::nullopt;
+        return text;
+    };
+
+    // Pass 1: UTF-8 entries
+    for (std::uint32_t i = 1; i < cpLen; ++i) {
+        if (data.tags[i] == L_.cpUtf8Tag) {
+            if (auto sym = readSymRaw(data.slots[i]); sym.has_value()) {
+                data.utf8.emplace(static_cast<std::uint16_t>(i), std::move(*sym));
+            }
+        }
+    }
+
+    // Pass 2: NameAndType entries ((u16 nameIdx) | (u16 descIdx << 16))
+    for (std::uint32_t i = 1; i < cpLen; ++i) {
+        if (data.tags[i] == 0 || data.tags[i] == L_.cpUtf8Tag) continue;
+        const std::uint64_t raw = data.slots[i];
+        if ((raw >> 32) != 0) continue;
+        const std::uint16_t lo = static_cast<std::uint16_t>(raw & 0xFFFFU);
+        const std::uint16_t hi = static_cast<std::uint16_t>((raw >> 16) & 0xFFFFU);
+        if (lo == 0 || hi == 0 || lo >= cpLen || hi >= cpLen) continue;
+        const auto itName = data.utf8.find(lo);
+        const auto itDesc = data.utf8.find(hi);
+        if (itName != data.utf8.end() && itDesc != data.utf8.end() && !itDesc->second.empty()) {
+            const char first = itDesc->second[0];
+            if (first == '(' || first == '[' || first == 'L' ||
+                (itDesc->second.size() == 1 && std::string_view("BCDFIJSZ").find(first) != std::string_view::npos)) {
+                data.nameAndTypes.emplace(static_cast<std::uint16_t>(i),
+                                          std::make_pair(itName->second, itDesc->second));
+            }
+        }
+    }
+
+    // Pass 3: Class entries (resolved Klass* or unresolved Symbol* or Utf8 index)
+    const std::uintptr_t csLo = L_.classSpaceStart;
+    const std::uintptr_t csHi = L_.classSpaceStart + (1ULL << 30);
+    for (std::uint32_t i = 1; i < cpLen; ++i) {
+        if (data.tags[i] == 0 || data.tags[i] == L_.cpUtf8Tag) continue;
+        const std::uint64_t raw = data.slots[i];
+        if (raw != 0 && (raw & 7ULL) == 0 && csLo != 0 && raw >= csLo && raw < csHi) {
+            std::string kn = ReadKlassName(static_cast<std::uintptr_t>(raw));
+            if (!kn.empty()) {
+                data.classes.emplace(static_cast<std::uint16_t>(i), std::move(kn));
+            }
+        } else if (raw > 0 && raw < cpLen) {
+            if (const auto uit = data.utf8.find(static_cast<std::uint16_t>(raw)); uit != data.utf8.end()) {
+                data.classes.emplace(static_cast<std::uint16_t>(i), uit->second);
+            }
+        }
+    }
+
+    // Pass 4: Fieldref / Methodref / InterfaceMethodref
+    for (std::uint32_t i = 1; i < cpLen; ++i) {
+        if (data.tags[i] == 0 || data.tags[i] == L_.cpUtf8Tag) continue;
+        const std::uint64_t raw = data.slots[i];
+        if ((raw >> 32) != 0) continue;
+        const std::uint16_t clsIdx = static_cast<std::uint16_t>(raw & 0xFFFFU);
+        const std::uint16_t natIdx = static_cast<std::uint16_t>((raw >> 16) & 0xFFFFU);
+        const auto natIt = data.nameAndTypes.find(natIdx);
+        if (natIt == data.nameAndTypes.end() || clsIdx == 0 || clsIdx >= cpLen) continue;
+
+        std::string ownerName;
+        if (const auto cit = data.classes.find(clsIdx); cit != data.classes.end()) {
+            ownerName = cit->second;
+        } else {
+            const std::uint64_t clsRaw = data.slots[clsIdx];
+            if (auto sym = readSymRaw(clsRaw); sym.has_value()) {
+                ownerName = *sym;
+                data.classes.emplace(clsIdx, ownerName);
+            } else if ((clsRaw >> 16) == 0 && clsRaw > 0 && clsRaw < cpLen) {
+                if (const auto uit = data.utf8.find(static_cast<std::uint16_t>(clsRaw)); uit != data.utf8.end()) {
+                    ownerName = uit->second;
+                    data.classes.emplace(clsIdx, ownerName);
+                }
+            }
+        }
+        if (ownerName.empty()) continue;
+
+        CpMemberRef ref{};
+        ref.valid = true;
+        ref.isMethod = !natIt->second.second.empty() && natIt->second.second[0] == '(';
+        ref.owner = std::move(ownerName);
+        ref.name = natIt->second.first;
+        ref.descriptor = natIt->second.second;
+        data.memberRefs.emplace(static_cast<std::uint16_t>(i), std::move(ref));
+    }
+
+    // Pass 5: Resolved Reference Map + String/Numeric literals
+    if (L_.cpRefMap != 0) {
+        const auto rmOpt = proc_.Read<std::uintptr_t>(pool + L_.cpRefMap, true);
+        if (rmOpt.has_value() && *rmOpt >= (1ULL << 20)) {
+            const auto rmCnt = proc_.Read<std::uint32_t>(*rmOpt, true).value_or(0);
+            if (rmCnt > 0 && rmCnt <= 0x10000U) {
+                data.referenceMap.resize(rmCnt);
+                if (!proc_.ReadCached(*rmOpt + 4, data.referenceMap.data(), rmCnt * sizeof(std::uint16_t))) {
+                    data.referenceMap.clear();
+                }
+            }
+        }
+    }
+
+    for (std::uint32_t i = 1; i < cpLen; ++i) {
+        if (data.tags[i] == 0 || data.tags[i] == L_.cpUtf8Tag) continue;
+        const std::uint16_t idx16 = static_cast<std::uint16_t>(i);
+        if (data.classes.count(idx16) || data.nameAndTypes.count(idx16) || data.memberRefs.count(idx16)) continue;
+        const std::uint64_t raw = data.slots[i];
+
+        if (raw >= (1ULL << 20) && raw < (1ULL << 47) && !(csLo != 0 && raw >= csLo && raw < csHi)) {
+            if (auto sym = readSymRaw(raw); sym.has_value()) {
+                data.strings.emplace(idx16, *sym);
+                continue;
+            }
+        }
+        if ((raw >> 32) == 0) {
+            const std::uint32_t u32 = static_cast<std::uint32_t>(raw & 0xFFFFFFFFULL);
+            data.ints[idx16] = static_cast<std::int32_t>(u32);
+            float fVal = 0.0f;
+            std::memcpy(&fVal, &u32, sizeof(float));
+            data.floats[idx16] = fVal;
+        }
+        data.longs[idx16] = static_cast<std::int64_t>(raw);
+        double dVal = 0.0;
+        std::memcpy(&dVal, &raw, sizeof(double));
+        data.doubles[idx16] = dVal;
+    }
+
+    // Pass 6: ConstantPoolCache entries
+    if (L_.cpCache != 0) {
+        const auto cacheOpt = proc_.Read<std::uintptr_t>(pool + L_.cpCache, true);
+        if (cacheOpt.has_value() && *cacheOpt >= (1ULL << 30)) {
+            const auto back = proc_.Read<std::uintptr_t>(*cacheOpt + 8, true);
+            const auto cnt = proc_.Read<std::uint32_t>(*cacheOpt, true);
+            if (back.has_value() && *back == pool && cnt.has_value() && *cnt > 0 && *cnt <= 0x10000U) {
+                struct RawCpCacheEntry {
+                    std::uint64_t f1;
+                    std::uint64_t f2;
+                    std::uint64_t indices;
+                    std::uint64_t flags;
+                };
+                std::vector<RawCpCacheEntry> rawEntries(*cnt);
+                if (proc_.ReadCached(*cacheOpt + 0x10, rawEntries.data(), rawEntries.size() * sizeof(RawCpCacheEntry))) {
+                    data.hasCache = true;
+                    data.cache.resize(*cnt);
+                    for (std::uint32_t i = 0; i < *cnt; ++i) {
+                        data.cache[i].cpIndex = static_cast<std::uint16_t>(rawEntries[i].indices & 0xFFFFULL);
+                        data.cache[i].bytecode1 = static_cast<std::uint8_t>((rawEntries[i].indices >> 16) & 0xFFULL);
+                        data.cache[i].bytecode2 = static_cast<std::uint8_t>((rawEntries[i].indices >> 24) & 0xFFULL);
+                        data.cache[i].f1 = static_cast<std::uintptr_t>(rawEntries[i].f1);
+                        data.cache[i].f2 = static_cast<std::uintptr_t>(rawEntries[i].f2);
+                        data.cache[i].flags = rawEntries[i].flags;
+                    }
+                }
+            }
+        }
+    }
+
+    auto [insIt, _] = cpDataCache_.emplace(klassVa, std::move(data));
+    return &insIt->second;
+}
+
+std::vector<JavaMethod> JvmRuntime::ReadDeclaredMethods(std::uintptr_t klassVa, bool includeBytecode) {
+    if (const auto it = methodsCache_.find(klassVa); it != methodsCache_.end()) {
+        if (!includeBytecode || methodsHaveBytecode_[klassVa]) {
+            return it->second;
+        }
+    }
+
+    std::vector<JavaMethod> out;
+    if (L_.methodNameDecoderRva == 0 || L_.methodSigDecoderRva == 0 ||
+        L_.methodConstMethod == 0 || L_.methodFlags == 0 || jvmBase_ == 0) {
+        return out;
+    }
+    const auto poolOpt = GetConstantPool(klassVa);
+    if (!poolOpt.has_value()) return out;
+    const std::uintptr_t pool = *poolOpt;
+
+    const auto ptrs = ReadClassMethodPtrs(klassVa);
+    if (ptrs.empty()) {
+        methodsCache_[klassVa] = out;
+        methodsHaveBytecode_[klassVa] = includeBytecode;
+        return out;
+    }
+
+    const LoadedClass* ownerCls = FindClassByKlassVa(klassVa);
+    const std::string ownerName = ownerCls != nullptr ? ownerCls->internalName : ReadKlassName(klassVa);
+    const std::uintptr_t nameDec = jvmBase_ + L_.methodNameDecoderRva;
+    const std::uintptr_t sigDec = jvmBase_ + L_.methodSigDecoderRva;
+
+    out.reserve(ptrs.size());
+    for (std::uintptr_t m : ptrs) {
+        if (m < (1ULL << 30)) continue;
+        const auto cmOpt = proc_.Read<std::uintptr_t>(m + L_.methodConstMethod, true);
+        if (!cmOpt.has_value() || *cmOpt < (1ULL << 30)) continue;
+        const std::uintptr_t cm = *cmOpt;
+
+        std::uint16_t cmFlags = 0;
+        if (L_.cmFlags != 0) {
+            cmFlags = proc_.Read<std::uint16_t>(cm + L_.cmFlags, true).value_or(0);
+            if ((cmFlags & 0x0040U) != 0) continue; // skip VM-generated overpass default bridge
+        }
+
+        const auto nIdxOpt = emu_.EmulateCall(nameDec, m, 15000);
+        const auto sIdxOpt = emu_.EmulateCall(sigDec, m, 15000);
+        if (!nIdxOpt.has_value() || !sIdxOpt.has_value()) continue;
+
+        const auto nameStr = ReadPoolSymbol(pool, static_cast<std::uint16_t>(*nIdxOpt & 0xFFFFULL));
+        const auto sigStr = ReadPoolSymbol(pool, static_cast<std::uint16_t>(*sIdxOpt & 0xFFFFULL));
+        if (!nameStr.has_value() || !sigStr.has_value()) continue;
+
+        JavaMethod jm{};
+        jm.ownerKlassVa = klassVa;
+        jm.ownerName = ownerName;
+        jm.methodVa = m;
+        jm.constMethodVa = cm;
+        jm.poolVa = pool;
+        jm.name = *nameStr;
+        jm.descriptor = *sigStr;
+        jm.flags = proc_.Read<std::uint16_t>(m + L_.methodFlags, true).value_or(0);
+        jm.cmFlags = cmFlags;
+        jm.sizeOfParameters = proc_.Read<std::uint16_t>(cm + L_.cmSizeOfParameters, true).value_or(0);
+        if (L_.methodCode != 0) {
+            jm.nmethodVa = proc_.Read<std::uintptr_t>(m + L_.methodCode, false).value_or(0);
+        }
+        if (L_.methodCompiledEntry != 0) {
+            jm.fromCompiledEntry = proc_.Read<std::uintptr_t>(m + L_.methodCompiledEntry, false).value_or(0);
+        }
+        if (L_.methodInterpretedEntry != 0) {
+            jm.fromInterpretedEntry = proc_.Read<std::uintptr_t>(m + L_.methodInterpretedEntry, false).value_or(0);
+        }
+
+        if (includeBytecode && !jm.IsNative() && !jm.IsAbstract() && L_.cmSizeWords != 0 && L_.cmCodeOffset != 0) {
+            const auto wordsOpt = proc_.Read<std::uint32_t>(cm + L_.cmSizeWords, true);
+            if (wordsOpt.has_value()) {
+                const std::uintptr_t totalBytes = static_cast<std::uintptr_t>(*wordsOpt) * 8ULL;
+                if (totalBytes > L_.cmCodeOffset && totalBytes <= 0x80000ULL) {
+                    std::uintptr_t codeEnd = cm + totalBytes;
+                    if (L_.cmFlags != 0 && (cmFlags & ~0x07FFU) == 0) {
+                        std::uint32_t annCount = 0;
+                        for (std::uint32_t b = 0x80U; b <= 0x400U; b <<= 1) {
+                            if (cmFlags & b) ++annCount;
+                        }
+                        std::uintptr_t endPtr = cm + totalBytes - 8ULL * annCount;
+                        auto walkU16 = [&](std::uintptr_t& ptr) -> std::optional<std::uint16_t> {
+                            if (ptr < cm + L_.cmCodeOffset + 2) return std::nullopt;
+                            ptr -= 2;
+                            return proc_.Read<std::uint16_t>(ptr, true);
+                        };
+                        if (cmFlags & 0x10U) (void)walkU16(endPtr); // generic signature
+                        if (cmFlags & 0x20U) {
+                            if (auto pc = walkU16(endPtr); pc.has_value() && *pc <= 255U && endPtr >= cm + L_.cmCodeOffset + 4ULL * *pc) {
+                                endPtr -= 4ULL * *pc;
+                            }
+                        }
+                        if (cmFlags & 0x02U) {
+                            if (auto cc = walkU16(endPtr); cc.has_value() && *cc <= 255U && endPtr >= cm + L_.cmCodeOffset + 2ULL * *cc) {
+                                endPtr -= 2ULL * *cc;
+                            }
+                        }
+                        if (cmFlags & 0x08U) {
+                            if (auto ec = walkU16(endPtr); ec.has_value() && *ec <= 256U && endPtr >= cm + L_.cmCodeOffset + 8ULL * *ec) {
+                                const std::uintptr_t tblStart = endPtr - 8ULL * *ec;
+                                for (std::uint16_t ei = 0; ei < *ec; ++ei) {
+                                    std::uint16_t h[4]{};
+                                    if (proc_.ReadCached(tblStart + 8ULL * ei, h, sizeof(h))) {
+                                        jm.handlers.push_back(JavaExceptionHandler{ h[0], h[1], h[2], h[3] });
+                                    }
+                                }
+                                endPtr = tblStart;
+                            }
+                        }
+                        if (endPtr >= cm + L_.cmCodeOffset && endPtr <= cm + totalBytes) {
+                            codeEnd = endPtr;
+                        }
+                    }
+
+                    const std::size_t span = static_cast<std::size_t>(codeEnd - (cm + L_.cmCodeOffset));
+                    jm.codeSpan = static_cast<std::uint32_t>(span);
+                    if (span > 0 && span <= 0x40000ULL) {
+                        jm.bytecodes.resize(span);
+                        if (!proc_.ReadCached(cm + L_.cmCodeOffset, jm.bytecodes.data(), span)) {
+                            jm.bytecodes.clear();
+                        }
+                    }
+                }
+            }
+        }
+
+        out.push_back(std::move(jm));
+    }
+
+    methodsCache_[klassVa] = out;
+    methodsHaveBytecode_[klassVa] = includeBytecode;
+    return out;
 }
 
 } // namespace szd

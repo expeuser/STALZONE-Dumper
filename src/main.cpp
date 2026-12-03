@@ -2,7 +2,9 @@
 #include "emu/RemoteEmulator.hpp"
 #include "jvm/JvmLayout.hpp"
 #include "jvm/JvmRuntime.hpp"
+#include "resolver/SdkExporter.hpp"
 #include "resolver/StalzoneResolver.hpp"
+#include "resolver/StaticAnalyzer.hpp"
 
 #include <Windows.h>
 
@@ -43,10 +45,14 @@ struct CliOptions {
     bool dumpStrings = false;
     std::string outStringsPath = "sz_strings.txt";
     bool watch = false;
+    bool collect = false;
+    std::uint32_t collectSec = 5;
+    std::string collectCachePath = "sz_collect_cache.txt";
     bool allowCache = true;
     std::string cachePath = "jvm_layout_cache.json";
     std::string outReportPath = "sz_dump_report.json";
     std::string outTextPath = "sz_dump.txt";
+    std::string outHppPath = "sz_sdk.hpp";
     bool noReport = false;
     bool verbose = true;
     bool showHelp = false;
@@ -69,17 +75,20 @@ void PrintHelp(const char* argv0) {
         "  --proc <name.exe>     Process name to attach (default: auto stalzonew.exe / stalzone.exe / jvm.dll)\n"
         "  --pid <pid>           Attach directly by decimal or hex PID\n\n"
         "Modes & inspection:\n"
-        "  --classes [substr]    List loaded SystemClassLoader classes (optional case-insensitive filter)\n"
-        "  --class <name>        Dump SuperChain, CP strings, and declared fields for class (dot or slash)\n"
+        "  --classes [substr]    List all loaded classes across ClassLoaders (optional case-insensitive filter)\n"
+        "  --class <name>        Dump SuperChain, CP strings, declared fields, and decoded methods\n"
         "  --obj <hex[,hex..]>   Inspect live heap object(s): class chain, fields, sub-objects, arrays\n"
         "  --grep <substr>       Search all loaded classes CP UTF-8 strings for substring\n"
         "  --strings [path]      Dump full decrypted strings.dat table (default: sz_strings.txt)\n"
+        "  --collect [sec]       Poll live ClassLoaders for dynamically/temporarily loaded classes (default: 5s)\n"
+        "  --collect-cache <p>   Accumulated dynamic classes file (default: sz_collect_cache.txt)\n"
         "  --watch               Live terminal watch loop for LocalPlayer/World/Entities/Matrices (Ctrl+C exits)\n\n"
         "Cache & output (relative paths resolve next to sz_dumper.exe):\n"
         "  --cache <path>        HotSpot layout cache JSON (default: jvm_layout_cache.json)\n"
         "  --no-cache            Force fresh dynamic HotSpot + Unicorn layout discovery\n"
-        "  --out <path>          Write resolved JSON report (default: sz_dump_report.json)\n"
+        "  --out <path>          Write resolved hybrid JSON report (default: sz_dump_report.json)\n"
         "  --out-txt <path>      Write human-readable dump report (default: sz_dump.txt)\n"
+        "  --out-hpp <path>      Write C++20 SDK offsets header (default: sz_sdk.hpp)\n"
         "  --no-report           Do not write report files\n"
         "  --quiet               Minimal logs\n"
         "  -h, --help            Show this help\n",
@@ -177,6 +186,23 @@ bool ParseArgs(int argc, char** argv, CliOptions& opts, std::string& outErr) {
             }
         } else if (arg == "--watch") {
             opts.watch = true;
+        } else if (arg == "--collect") {
+            opts.collect = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                char* endp = nullptr;
+                unsigned long sec = std::strtoul(argv[++i], &endp, 10);
+                if (!endp || *endp != '\0') {
+                    outErr = "invalid --collect seconds";
+                    return false;
+                }
+                opts.collectSec = static_cast<std::uint32_t>(sec);
+            }
+        } else if (arg == "--collect-cache") {
+            if (i + 1 >= argc) {
+                outErr = "--collect-cache requires a path";
+                return false;
+            }
+            opts.collectCachePath = argv[++i];
         } else if (arg == "--no-cache") {
             opts.allowCache = false;
         } else if (arg == "--cache") {
@@ -197,6 +223,12 @@ bool ParseArgs(int argc, char** argv, CliOptions& opts, std::string& outErr) {
                 return false;
             }
             opts.outTextPath = argv[++i];
+        } else if (arg == "--out-hpp") {
+            if (i + 1 >= argc) {
+                outErr = "--out-hpp requires a path";
+                return false;
+            }
+            opts.outHppPath = argv[++i];
         } else if (arg == "--no-report") {
             opts.noReport = true;
         } else if (arg == "--quiet") {
@@ -275,69 +307,40 @@ void PrintClassInspection(szd::JvmRuntime& rt, const szd::LoadedClass& cls) {
             std::printf("    [%zu] %s\n", i, cpStrings[i].c_str());
         }
     }
-    const auto mptrs = rt.ReadClassMethodPtrs(cls.klassVa);
-    std::printf("  methods (%zu):\n", mptrs.size());
-    for (std::size_t mi = 0; mi < mptrs.size(); ++mi) {
-        std::uintptr_t m = mptrs[mi];
-        auto cm = rt.Proc().Read<std::uintptr_t>(m + rt.Layout().methodConstMethod, true).value_or(0);
-        std::uint64_t q[14]{};
-        (void)rt.Proc().ReadCached(m, q, sizeof(q));
-        if (mptrs.size() > 24 && q[4] == 0) continue;
-        std::uint8_t jit[192]{};
-        bool hasJit = (q[4] != 0 && q[7] >= (1ULL << 30) && rt.Proc().ReadCached(static_cast<std::uintptr_t>(q[7]), jit, sizeof(jit)));
-        if (mptrs.size() > 24) {
-            if (!hasJit) continue;
-            // Filter to small getter/coord-like methods or ones touching +0x18..+0x90
-            bool interesting = false;
-            for (std::size_t k = 0; k + 3 < sizeof(jit); ++k) {
-                if ((jit[k] == 0xB8 && jit[k+1] == 0xF0 && jit[k+2] == 0x7E) || // 182612 Klass* low?
-                    (jit[k] == 0x8B && jit[k+1] == 0x82 && jit[k+2] == 0x90 && jit[k+3] == 0x00) ||
-                    (jit[k] == 0x42 && (jit[k+1] == 0x18 || jit[k+1] == 0x20 || jit[k+1] == 0x28 || jit[k+1] == 0x30))) {
-                    interesting = true;
-                    break;
-                }
-            }
-            if (!interesting) continue;
-        }
-        std::printf("    [m#%zu] Method*=0x%llX CM=0x%llX q4=0x%llX q7=0x%llX\n",
+    const auto methods = rt.ReadDeclaredMethods(cls.klassVa, true);
+    const auto* cpData = rt.ReadConstantPoolData(cls.klassVa);
+    szd::BytecodeDecoder decoder;
+    const bool decOk = decoder.Calibrate(rt);
+    std::printf("  declared methods (%zu):\n", methods.size());
+    for (std::size_t mi = 0; mi < methods.size(); ++mi) {
+        const auto& m = methods[mi];
+        std::printf("    [m#%zu] %-7s flags=0x%04X span=%-4u %s%s%s",
                     mi,
-                    static_cast<unsigned long long>(m),
-                    static_cast<unsigned long long>(cm),
-                    static_cast<unsigned long long>(q[4]),
-                    static_cast<unsigned long long>(q[7]));
-        if (hasJit) {
-            std::printf("       JIT@q7=0x%llX:", static_cast<unsigned long long>(q[7]));
-            for (std::size_t k = 0; k < sizeof(jit); ++k) std::printf(" %02X", jit[k]);
-            std::printf("\n");
-            for (std::size_t k = 0; k + 5 <= sizeof(jit); ++k) {
-                if (jit[k] == 0xB8 && jit[k+1] == 0x50 && jit[k+2] == 0xB3 && jit[k+3] == 0x32 && jit[k+4] == 0xC0) {
-                    for (std::size_t j = k + 5; j + 5 <= sizeof(jit) && j < k + 24; ++j) {
-                        if (jit[j] == 0xE8) {
-                            std::int32_t rel = 0;
-                            std::memcpy(&rel, &jit[j + 1], 4);
-                            std::uintptr_t dst = static_cast<std::uintptr_t>(q[7] + j + 5 + rel);
-                            std::uint8_t stub[64]{};
-                            (void)rt.Proc().ReadCached(dst, stub, sizeof(stub));
-                            std::printf("       CALL stub@0x%llX:", static_cast<unsigned long long>(dst));
-                            for (std::size_t s = 0; s < sizeof(stub); ++s) std::printf(" %02X", stub[s]);
-                            std::printf("\n");
-                            break;
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    const auto methodsCode = rt.ReadClassMethodBytecodes(cls.klassVa);
-    std::printf("  methods bytecodes (%zu):\n", methodsCode.size());
-    for (std::size_t mi = 0; mi < (std::min<std::size_t>)(methodsCode.size(), 16); ++mi) {
-        std::printf("    [m#%zu len=%zu]", mi, methodsCode[mi].size());
-        const std::size_t cap = (std::min<std::size_t>)(methodsCode[mi].size(), 64);
-        for (std::size_t bi = 0; bi < cap; ++bi) {
-            std::printf(" %02X", methodsCode[mi][bi]);
+                    m.IsStatic() ? "static" : "inst",
+                    m.flags,
+                    m.codeSpan,
+                    m.name.c_str(),
+                    m.descriptor.c_str(),
+                    m.IsCompiled() ? " [JIT]" : "");
+        if (m.IsCompiled()) {
+            std::printf(" (nmethod=0x%llX)", static_cast<unsigned long long>(m.nmethodVa));
         }
         std::printf("\n");
+        if (decOk && !m.bytecodes.empty()) {
+            const auto insns = decoder.Decode(m, cpData);
+            std::size_t shownRefs = 0;
+            for (const auto& ins : insns) {
+                if (shownRefs >= 6) break;
+                if (ins.memberRef.valid) {
+                    std::printf("        -> %s.%s%s\n", ins.memberRef.owner.c_str(),
+                                ins.memberRef.name.c_str(), ins.memberRef.descriptor.c_str());
+                    ++shownRefs;
+                } else if (!ins.stringVal.empty()) {
+                    std::printf("        -> ldc \"%s\"\n", ins.stringVal.c_str());
+                    ++shownRefs;
+                }
+            }
+        }
     }
 }
 
@@ -473,7 +476,9 @@ int main(int argc, char** argv) {
     opts.cachePath = ResolveExeRelative(opts.cachePath);
     opts.outReportPath = ResolveExeRelative(opts.outReportPath);
     opts.outTextPath = ResolveExeRelative(opts.outTextPath);
+    opts.outHppPath = ResolveExeRelative(opts.outHppPath);
     opts.outStringsPath = ResolveExeRelative(opts.outStringsPath);
+    opts.collectCachePath = ResolveExeRelative(opts.collectCachePath);
 
     szd::RemoteEmulator emu(proc);
     szd::JvmLayout layout{};
@@ -490,7 +495,14 @@ int main(int argc, char** argv) {
         PauseIfOwnConsole();
         return 5;
     }
-    std::printf("[jvm] SystemClassLoader classes discovered: %zu\n", rt.Classes().size());
+    {
+        std::size_t dynCount = 0;
+        for (const auto& c : rt.Classes()) {
+            if (!c.isBootstrap && !c.isSystemLoader && !c.isArray) ++dynCount;
+        }
+        std::printf("[jvm] Total loaded classes (all ClassLoaders): %zu (dynamic/child-loader non-array: %zu)\n",
+                    rt.Classes().size(), dynCount);
+    }
 
     if (!opts.grepNeedle.empty()) {
         std::size_t hits = 0;
@@ -514,7 +526,9 @@ int main(int argc, char** argv) {
         std::size_t shown = 0;
         for (const auto& c : rt.Classes()) {
             if (ContainsInsensitive(c.internalName, opts.classFilter)) {
-                std::printf("  0x%012llX  %s%s\n",
+                const char* tag = c.isSystemLoader ? "sys " : (c.isBootstrap ? "boot" : "dyn ");
+                std::printf("  [%s] 0x%012llX  %s%s\n",
+                            tag,
                             static_cast<unsigned long long>(c.klassVa),
                             c.internalName.c_str(),
                             c.isArray ? " []" : "");
@@ -526,12 +540,14 @@ int main(int argc, char** argv) {
     }
 
     if (!opts.inspectClass.empty()) {
-        const auto* cls = rt.FindClass(opts.inspectClass);
-        if (!cls) {
+        const auto allMatches = rt.FindAllClasses(opts.inspectClass);
+        if (allMatches.empty()) {
             std::fprintf(stderr, "[class] not found: %s\n", opts.inspectClass.c_str());
             return 6;
         }
-        PrintClassInspection(rt, *cls);
+        for (const auto* cls : allMatches) {
+            PrintClassInspection(rt, *cls);
+        }
         return 0;
     }
 
@@ -542,21 +558,35 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    szd::StalzoneResolver resolver(rt);
     szd::StalzoneResolvedMap resolved{};
+    if (opts.collect) {
+        std::printf("[collect] Watching live ClassLoaderDataGraph for %u s...\n", opts.collectSec);
+        const std::size_t newly = szd::SdkExporter::RunLiveCollector(
+            rt, opts.collectSec, opts.collectCachePath, resolved, opts.verbose);
+        std::printf("[collect] Captured %zu newly loaded class(es); saved cache -> %s\n",
+                    newly, opts.collectCachePath.c_str());
+    }
+
+    szd::StalzoneResolver resolver(rt);
     const bool ok = resolver.ResolveAll(resolved, opts.verbose);
     resolver.PrintSummary(resolved);
+    szd::SdkExporter::PrintSdkSummary(resolved);
 
     if (!opts.noReport) {
-        if (resolver.WriteJsonReport(opts.outReportPath, layout, resolved)) {
+        if (szd::SdkExporter::WriteFullJsonReport(opts.outReportPath, layout, resolved)) {
             std::printf("[out] wrote %s\n", opts.outReportPath.c_str());
         } else {
             std::fprintf(stderr, "[out] failed to write %s\n", opts.outReportPath.c_str());
         }
-        if (resolver.WriteTextReport(opts.outTextPath, proc.Pid(), proc.ProcessPath(), layout, resolved)) {
+        if (szd::SdkExporter::WriteFullTextReport(opts.outTextPath, proc.Pid(), proc.ProcessPath(), layout, resolved, rt)) {
             std::printf("[out] wrote %s\n", opts.outTextPath.c_str());
         } else {
             std::fprintf(stderr, "[out] failed to write %s\n", opts.outTextPath.c_str());
+        }
+        if (szd::SdkExporter::WriteCppSdkHeader(opts.outHppPath, layout, resolved)) {
+            std::printf("[out] wrote %s\n", opts.outHppPath.c_str());
+        } else {
+            std::fprintf(stderr, "[out] failed to write %s\n", opts.outHppPath.c_str());
         }
     }
 

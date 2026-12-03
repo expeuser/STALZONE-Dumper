@@ -2,13 +2,79 @@
 
 #include "jvm/JvmRuntime.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace szd {
+
+struct VariantCandidate {
+    std::string symbolName;
+    std::uintptr_t address = 0;
+    std::uint32_t offset = 0;
+    int score = 0;
+    std::string source;
+    std::string evidence;
+};
+
+struct SdkClassEntry {
+    std::string roleKey;
+    std::string className;
+    std::uintptr_t klassVa = 0;
+    int confidence = 0;
+    std::string source;
+    std::string evidence;
+    std::vector<VariantCandidate> variants;
+};
+
+struct SdkMethodEntry {
+    std::string roleKey;
+    std::string ownerKey;
+    std::string ownerClass;
+    std::string name;
+    std::string descriptor;
+    std::uint16_t accessFlags = 0;
+    std::uintptr_t methodVa = 0;
+    std::uintptr_t nmethodVa = 0;
+    std::uint32_t codeSpan = 0;
+    int confidence = 0;
+    std::string source;
+    std::string evidence;
+    std::vector<VariantCandidate> variants;
+};
+
+struct SdkFieldEntry {
+    std::string roleKey;
+    std::string ownerKey;
+    std::string ownerClass;
+    std::string name;
+    std::string descriptor;
+    std::uint32_t offset = 0;
+    bool isStatic = false;
+    bool viaHolder = false;
+    std::string holderClass;
+    std::string holderFieldName;
+    std::uint32_t holderFieldOffset = 0;
+    std::string innerFieldName;
+    std::uint32_t innerFieldOffset = 0;
+    int confidence = 0;
+    std::string source;
+    std::string evidence;
+    std::vector<VariantCandidate> variants;
+};
+
+struct SdkDynamicClassRecord {
+    std::string className;
+    std::uintptr_t klassVa = 0;
+    std::uintptr_t loaderDataVa = 0;
+    bool isSystemLoader = false;
+    bool isTemporaryOrChildLoader = false;
+    bool collectedLater = false;
+};
 
 struct ResolvedFieldRef {
     std::string name;
@@ -143,8 +209,93 @@ struct StalzoneResolvedMap {
     CoordAxisCodec coordX;
     CoordAxisCodec coordY;
     CoordAxisCodec coordZ;
+    CoordAxisCodec coordPrevX;
+    CoordAxisCodec coordPrevY;
     CoordAxisCodec coordPrevZ;
     LivingTelemetryInfo telemetry;
+
+    // Unified Static + Runtime + Multi-Variant SDK Registries
+    std::map<std::string, SdkClassEntry> sdkClasses;
+    std::map<std::string, SdkMethodEntry> sdkMethods;
+    std::map<std::string, SdkFieldEntry> sdkFields;
+    std::vector<SdkDynamicClassRecord> dynamicClasses;
+
+    void PutSdkClass(std::string roleKey, std::string className, std::uintptr_t klassVa,
+                     int confidence, std::string source, std::string evidence) {
+        auto& dst = sdkClasses[roleKey];
+        if (dst.roleKey.empty()) dst.roleKey = roleKey;
+        const bool alreadyVariant = std::any_of(dst.variants.begin(), dst.variants.end(), [&](const VariantCandidate& v) {
+            return v.symbolName == className && v.address == klassVa;
+        });
+        if (!alreadyVariant) {
+            dst.variants.push_back(VariantCandidate{ className, klassVa, 0, confidence, source, evidence });
+        }
+        if (dst.className.empty() || confidence >= dst.confidence) {
+            if (!dst.source.empty() && dst.source != source && dst.className == className) {
+                dst.source = "static+runtime";
+                dst.confidence = (std::max)(dst.confidence, confidence);
+            } else {
+                dst.className = std::move(className);
+                dst.klassVa = klassVa;
+                dst.confidence = confidence;
+                dst.source = std::move(source);
+            }
+            dst.evidence = std::move(evidence);
+        }
+    }
+
+    void PutSdkMethod(std::string roleKey, std::string ownerKey, std::string ownerClass,
+                      std::string name, std::string descriptor, std::uint16_t accessFlags,
+                      std::uintptr_t methodVa, std::uintptr_t nmethodVa, std::uint32_t codeSpan,
+                      int confidence, std::string source, std::string evidence) {
+        auto& dst = sdkMethods[roleKey];
+        if (dst.roleKey.empty()) dst.roleKey = roleKey;
+        const std::string sym = ownerClass + "." + name + descriptor;
+        const bool alreadyVariant = std::any_of(dst.variants.begin(), dst.variants.end(), [&](const VariantCandidate& v) {
+            return v.symbolName == sym && v.address == methodVa;
+        });
+        if (!alreadyVariant) {
+            dst.variants.push_back(VariantCandidate{ sym, methodVa, codeSpan, confidence, source, evidence });
+        }
+        if (dst.name.empty() || confidence >= dst.confidence) {
+            dst.ownerKey = std::move(ownerKey);
+            dst.ownerClass = std::move(ownerClass);
+            dst.name = std::move(name);
+            dst.descriptor = std::move(descriptor);
+            dst.accessFlags = accessFlags;
+            dst.methodVa = methodVa;
+            dst.nmethodVa = nmethodVa;
+            dst.codeSpan = codeSpan;
+            dst.confidence = confidence;
+            dst.source = (!dst.source.empty() && dst.source != source) ? "static+runtime" : std::move(source);
+            dst.evidence = std::move(evidence);
+        }
+    }
+
+    void PutSdkField(std::string roleKey, std::string ownerKey, std::string ownerClass,
+                     std::string name, std::string descriptor, std::uint32_t offset, bool isStatic,
+                     int confidence, std::string source, std::string evidence) {
+        auto& dst = sdkFields[roleKey];
+        if (dst.roleKey.empty()) dst.roleKey = roleKey;
+        const std::string sym = ownerClass + "." + name + ":" + descriptor;
+        const bool alreadyVariant = std::any_of(dst.variants.begin(), dst.variants.end(), [&](const VariantCandidate& v) {
+            return v.symbolName == sym && v.offset == offset;
+        });
+        if (!alreadyVariant) {
+            dst.variants.push_back(VariantCandidate{ sym, 0, offset, confidence, source, evidence });
+        }
+        if (dst.name.empty() || confidence >= dst.confidence) {
+            dst.ownerKey = std::move(ownerKey);
+            dst.ownerClass = std::move(ownerClass);
+            dst.name = std::move(name);
+            dst.descriptor = std::move(descriptor);
+            dst.offset = offset;
+            dst.isStatic = isStatic;
+            dst.confidence = confidence;
+            dst.source = (!dst.source.empty() && dst.source != source) ? "static+runtime" : std::move(source);
+            dst.evidence = std::move(evidence);
+        }
+    }
 };
 
 class StalzoneResolver {

@@ -2,6 +2,8 @@
 
 #include "core/ProcessReader.hpp"
 #include "emu/RemoteEmulator.hpp"
+#include "resolver/SdkResolvers.hpp"
+#include "resolver/StaticAnalyzer.hpp"
 
 #include <Windows.h>
 #include <algorithm>
@@ -1820,7 +1822,27 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
         }
     }
 
-    return outMap.minecraftKlass != 0 || outMap.entityKlass != 0 || outMap.matrix4fKlass != 0;
+    // 9. Hybrid Static Bytecode Graph + Multi-Variant Resolvers (works even before world load / JIT!)
+    {
+        BytecodeDecoder decoder;
+        const bool decOk = decoder.Calibrate(rt_);
+        if (verbose) {
+            std::printf("[static] Live bytecode decoder calibrated: %s\n", decOk ? "OK (Object.toString verified)" : "FALLBACK");
+        }
+        StaticIndex sidx(rt_, decoder);
+        if (!outMap.anchors.decryptorClass.empty() && !outMap.stringTable.empty()) {
+            sidx.SetStringDecryptorInfo(outMap.anchors.decryptorClass, outMap.anchors.decryptorField, &outMap.stringTable);
+        }
+        sidx.BuildMetadataIndex(false);
+        if (verbose) {
+            std::printf("[static] ConstantPool metadata graph indexed: %zu non-bootstrap classes\n",
+                sidx.IndexedClassCount());
+        }
+        SdkResolvers::RunAll(rt_, sidx, outMap, verbose);
+    }
+
+    return outMap.minecraftKlass != 0 || outMap.entityKlass != 0 ||
+           outMap.matrix4fKlass != 0 || !outMap.sdkClasses.empty();
 }
 
 bool StalzoneResolver::ReadMatrix4fObj(
