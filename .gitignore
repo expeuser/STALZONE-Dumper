@@ -1,0 +1,31 @@
+# Build directories & artifacts
+build/
+out/
+cmake-build-*/
+.vs/
+CMakeCache.txt
+CMakeFiles/
+*.dir/
+*.obj
+*.o
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.idb
+*.exe
+*.user
+*.suo
+
+# Local release package & live runtime dump outputs (keep personal dumps/IGNs out of git)
+release/
+sz_dump.txt
+sz_dump_report.json
+sz_strings.txt
+jvm_layout_cache.json
+
+# Editors & OS metadata
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

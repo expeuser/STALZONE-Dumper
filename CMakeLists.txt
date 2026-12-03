@@ -1,0 +1,73 @@
+cmake_minimum_required(VERSION 3.24)
+cmake_policy(SET CMP0091 NEW)
+
+project(sz_dumper VERSION 1.0.0 LANGUAGES CXX)
+
+if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "sz_dumper targets Windows x64 only.")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+include(FetchContent)
+
+set(SZ_SAVED_BUILD_SHARED "${BUILD_SHARED_LIBS}")
+set(BUILD_SHARED_LIBS OFF)
+set(UNICORN_BUILD_TESTS OFF CACHE BOOL "Disable Unicorn tests" FORCE)
+set(UNICORN_INSTALL OFF CACHE BOOL "Disable Unicorn install" FORCE)
+set(UNICORN_ARCH "x86" CACHE STRING "Build only x86/x64 Unicorn backend" FORCE)
+
+FetchContent_Declare(
+    unicorn
+    URL https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(unicorn)
+set(BUILD_SHARED_LIBS "${SZ_SAVED_BUILD_SHARED}")
+
+add_executable(sz_dumper
+    src/main.cpp
+    src/core/ProcessReader.hpp
+    src/core/ProcessReader.cpp
+    src/emu/RemoteEmulator.hpp
+    src/emu/RemoteEmulator.cpp
+    src/jvm/JvmLayout.hpp
+    src/jvm/JvmLayout.cpp
+    src/jvm/JvmRuntime.hpp
+    src/jvm/JvmRuntime.cpp
+    src/resolver/StalzoneResolver.hpp
+    src/resolver/StalzoneResolver.cpp
+)
+
+target_include_directories(sz_dumper PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_compile_definitions(sz_dumper PRIVATE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    UNICODE
+    _UNICODE
+)
+
+if(MSVC)
+    target_compile_options(sz_dumper PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/W4>
+        $<$<COMPILE_LANGUAGE:CXX>:/permissive->
+        $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
+        $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
+    )
+endif()
+
+target_link_libraries(sz_dumper PRIVATE
+    unicorn
+    bcrypt
+    psapi
+)
+
+set_target_properties(sz_dumper PROPERTIES
+    OUTPUT_NAME "sz_dumper"
+)
