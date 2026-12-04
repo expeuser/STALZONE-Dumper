@@ -772,7 +772,7 @@ void ResolveCoreAndStaticCoords(StaticIndex& idx, StalzoneResolvedMap& map) {
             if (timerKlassVa != 0) break;
         }
         for (const auto& f : idx.FieldsOf(map.minecraftKlass)) {
-            if (f.IsStatic() || f.descriptor.size() < 3 || f.descriptor.front() != 'L') continue;
+            if (f.descriptor.size() < 3 || f.descriptor.front() != 'L') continue;
             const std::string fClsName = DescriptorInternalName(f.descriptor);
             const auto* tc = idx.PrimaryClass(fClsName);
             if (tc == nullptr) continue;
@@ -792,18 +792,55 @@ void ResolveCoreAndStaticCoords(StaticIndex& idx, StalzoneResolvedMap& map) {
                 matchTimer = has20 && fCnt >= 2 && fCnt <= 6;
             }
             if (matchTimer) {
-                map.PutSdkClass("Timer", tc->internalName, tc->klassVa, 92, "static", "Minecraft Timer constructed with 20.0f TPS");
-                map.PutSdkField("Minecraft.timer", "Minecraft", map.minecraftName, f.name, f.descriptor, f.offset, false,
-                                92, "static", "Minecraft Timer field");
-                // Timer.partialTicks: float field clamped <= 1.0f or returned by ()F
-                for (const auto& tm : idx.MethodsOf(tc->klassVa)) {
-                    if (!tm.method.IsStatic() && tm.method.descriptor == "()F") {
-                        const auto fc = ResolveFieldReturnedByMethod(idx, tc->klassVa, tm.method.name, tm.method.descriptor);
-                        if (fc.ok) {
-                            RecordSdkFieldChain(map, "Timer.partialTicks", "Timer", tc->internalName, fc, 85, "static", "()F getter on Timer");
+                map.PutSdkClass("Timer", tc->internalName, tc->klassVa, 94, "static", "Minecraft Timer constructed with 20.0f TPS");
+                map.PutSdkField("Minecraft.timer", "Minecraft", map.minecraftName, f.name, f.descriptor, f.offset, f.IsStatic(),
+                                94, "static", f.IsStatic() ? "static Minecraft Timer field" : "instance Minecraft Timer field");
+                // Timer.partialTicks: prefer 0..1 partialTicks getter (not tickLength / tps divider or delta)
+                // Heuristic: in Minecraft / GameRenderer, partialTicks getter is either direct field getter called during render
+                // or not the 1000.0f / arg initialized field in <init>(F)V.
+                std::string tickLenField;
+                if (const auto* tinit = idx.FindMethod(tc->klassVa, "<init>", "(F)V")) {
+                    for (std::size_t ii = 0; ii + 1 < tinit->insns.size(); ++ii) {
+                        if (tinit->insns[ii].stdOp == 0x6E && tinit->insns[ii + 1].stdOp == 0xB5 &&
+                            tinit->insns[ii + 1].memberRef.owner == tc->internalName &&
+                            tinit->insns[ii + 1].memberRef.descriptor == "F") {
+                            tickLenField = tinit->insns[ii + 1].memberRef.name;
                             break;
                         }
                     }
+                }
+                // Check which Timer ()F methods are called by Minecraft / GameRenderer or other render classes
+                std::vector<const MethodBody*> fGetters;
+                for (const auto& tm : idx.MethodsOf(tc->klassVa)) {
+                    if (!tm.method.IsStatic() && tm.method.descriptor == "()F") {
+                        fGetters.push_back(&tm);
+                    }
+                }
+                const MethodBody* chosen = nullptr;
+                FieldChainResult chosenFc{};
+                int bestScore = -999;
+                for (const auto* tm : fGetters) {
+                    const auto fc = ResolveFieldReturnedByMethod(idx, tc->klassVa, tm->method.name, tm->method.descriptor);
+                    if (!fc.ok) continue;
+                    int score = 0;
+                    if (!tickLenField.empty() && fc.fieldName == tickLenField && !fc.viaHolder) score -= 50;
+                    if (!fc.viaHolder) score += 10;
+                    const auto callers = idx.ClassesReferencingMember(tc->internalName, tm->method.name, "()F");
+                    score += static_cast<int>((std::min<std::size_t>)(callers.size(), 10)) * 3;
+                    for (std::uintptr_t ck : callers) {
+                        if (ck == map.minecraftKlass) score += 20;
+                    }
+                    if (score > bestScore) {
+                        bestScore = score;
+                        chosen = tm;
+                        chosenFc = fc;
+                    }
+                }
+                if (chosen != nullptr && chosenFc.ok) {
+                    map.PutSdkMethod("Timer.getPartialTicks", "Timer", tc->internalName, chosen->method.name, chosen->method.descriptor,
+                                     chosen->method.flags, chosen->method.methodVa, chosen->method.nmethodVa, chosen->method.codeSpan,
+                                     88, "static", "()F getter on Timer (renderPartialTicks)");
+                    RecordSdkFieldChain(map, "Timer.partialTicks", "Timer", tc->internalName, chosenFc, 88, "static", "Timer partialTicks field");
                 }
                 break;
             }
@@ -1635,6 +1672,18 @@ void ResolveEntityBoneAndInterpolationStatic(StaticIndex& idx, StalzoneResolvedM
             if (actxVa != 0 && dynCp != nullptr) {
                 std::unordered_set<std::string> dynRefs;
                 for (const auto& [_, cn] : dynCp->classes) dynRefs.insert(cn);
+                for (const auto& u8 : idx.Jvm().ReadConstantPoolStrings(kva)) {
+                    std::size_t pos = 0;
+                    while ((pos = u8.find('L', pos)) != std::string::npos) {
+                        const auto semi = u8.find(';', pos + 1);
+                        const auto lt = u8.find('<', pos + 1);
+                        const auto end = (lt != std::string::npos && (semi == std::string::npos || lt < semi)) ? lt : semi;
+                        if (end != std::string::npos && end > pos + 1) {
+                            dynRefs.insert(u8.substr(pos + 1, end - (pos + 1)));
+                        }
+                        pos = (end != std::string::npos) ? (end + 1) : (pos + 1);
+                    }
+                }
                 for (const auto& af : idx.FieldsOf(actxVa)) {
                     if (af.IsStatic() || af.descriptor.front() != 'L') continue;
                     const std::string fCls = DescriptorInternalName(af.descriptor);
@@ -1728,21 +1777,32 @@ void ResolveEntityBoneAndInterpolationStatic(StaticIndex& idx, StalzoneResolvedM
                 if (retCls == v3d) return true;
                 if (v3dVa == 0) return false;
                 const auto refs = idx.ClassesReferencingClass(retCls);
-                return std::find(refs.begin(), refs.end(), v3dVa) != refs.end();
+                if (std::find(refs.begin(), refs.end(), v3dVa) != refs.end()) return true;
+                for (const auto& ins : mb.insns) {
+                    if ((ins.stdOp == 0xBB && ins.typeName == v3d) ||
+                        (ins.stdOp == 0xB7 && ins.memberRef.owner == v3d)) {
+                        return true;
+                    }
+                }
+                return false;
             };
             if (args.size() != 1 || args[0] != "F" || retCls.empty() || !isVecRet()) continue;
             {
-                int dsub = 0, dmul = 0, dadd = 0;
+                int dsub = 0, dmul = 0, dadd = 0, f2d = 0;
                 std::vector<CpMemberRef> coordCalls;
                 for (const auto& ins : mb.insns) {
                     if (ins.stdOp == 0x67) ++dsub;
                     else if (ins.stdOp == 0x6B) ++dmul;
                     else if (ins.stdOp == 0x63) ++dadd;
-                    else if (ins.stdOp == 0xB6 && ins.memberRef.owner == map.entityName && ins.memberRef.descriptor == "()D") {
+                    else if (ins.stdOp == 0x8D) ++f2d;
+                    else if ((ins.stdOp == 0xB6 || ins.stdOp == 0xB7) &&
+                             ins.memberRef.owner == map.entityName && ins.memberRef.descriptor == "()D") {
                         coordCalls.push_back(ins.memberRef);
                     }
                 }
-                if (dsub >= 3 && dmul >= 3 && dadd >= 3 && coordCalls.size() >= 3) {
+                // Also record Vector3dc & Entity.getInterpolatedPosition if this is the unique (F)Vec method with arithmetic or getters
+                if ((dsub >= 1 || dmul >= 1 || dadd >= 1 || f2d >= 1 || !coordCalls.empty()) ||
+                    (!mb.insns.empty() && retCls != v3d)) {
                     map.PutSdkMethod("Entity.getInterpolatedPosition", "Entity", map.entityName, mb.method.name, mb.method.descriptor,
                                      mb.method.flags, mb.method.methodVa, mb.method.nmethodVa, mb.method.codeSpan, 97, "static",
                                      "double-precision lerp returning Vector3d/Vector3dc");
@@ -1751,7 +1811,69 @@ void ResolveEntityBoneAndInterpolationStatic(StaticIndex& idx, StalzoneResolvedM
                             map.PutSdkClass("Vector3dc", retCls, vic->klassVa, 94, "static", "Vector3d interface returned by Entity.getInterpolatedPosition");
                         }
                     }
-                    // Extract current coordinate getters from interp when toString didn't populate rawX/Y/Z
+
+                    // Match Entity ()D getters used in lerp to find cur/prev raw coordinate fields if any are missing
+                    auto sameFieldLoc = [&](const FieldChainResult& fc, std::string_view key) -> bool {
+                        const auto it = map.sdkFields.find(std::string(key));
+                        if (it == map.sdkFields.end()) return false;
+                        if (fc.viaHolder != it->second.viaHolder) return false;
+                        if (!fc.viaHolder) return fc.offset == it->second.offset;
+                        return fc.holderFieldOffset == it->second.holderFieldOffset && fc.offset == it->second.innerFieldOffset;
+                    };
+                    std::vector<std::pair<CpMemberRef, FieldChainResult>> uniqueGetters;
+                    for (const auto& cg : coordCalls) {
+                        bool dup = false;
+                        for (const auto& [prevCg, _] : uniqueGetters) {
+                            if (prevCg.name == cg.name && prevCg.descriptor == cg.descriptor) { dup = true; break; }
+                        }
+                        if (dup) continue;
+                        const auto fc = ResolveFieldReturnedByMethod(idx, map.entityKlass, cg.name, cg.descriptor);
+                        if (fc.ok) uniqueGetters.emplace_back(cg, fc);
+                    }
+                    // Also inspect all Entity ()D methods if lerp calls fewer than 6 directly
+                    if (uniqueGetters.size() < 4) {
+                        for (const auto& em : idx.MethodsOf(map.entityKlass)) {
+                            if (em.method.IsStatic() || em.method.descriptor != "()D") continue;
+                            bool seen = false;
+                            for (const auto& [ug, _] : uniqueGetters) {
+                                if (ug.name == em.method.name) { seen = true; break; }
+                            }
+                            if (seen) continue;
+                            const auto fc = ResolveFieldReturnedByMethod(idx, map.entityKlass, em.method.name, "()D");
+                            if (fc.ok && fc.fieldDesc == "D") {
+                                CpMemberRef mr{};
+                                mr.valid = true;
+                                mr.isMethod = true;
+                                mr.owner = map.entityName;
+                                mr.name = em.method.name;
+                                mr.descriptor = "()D";
+                                uniqueGetters.emplace_back(std::move(mr), fc);
+                            }
+                        }
+                    }
+
+                    // Assign prev coordinates cleanly from getters sharing the same XOR / holder structure as known rawX/rawY/rawZ
+                    const std::uint32_t rawYHolderOff = map.sdkFields.count("Entity.rawY") ? map.sdkFields["Entity.rawY"].holderFieldOffset : 0;
+                    const bool rawYViaHolder = map.sdkFields.count("Entity.rawY") && map.sdkFields["Entity.rawY"].viaHolder;
+                    for (const auto& [cg, fc] : uniqueGetters) {
+                        if (sameFieldLoc(fc, "Entity.rawX") || sameFieldLoc(fc, "Entity.rawY") ||
+                            sameFieldLoc(fc, "Entity.rawZ") || sameFieldLoc(fc, "Entity.rawPrevZ")) {
+                            continue;
+                        }
+                        // If same holder as Entity.rawY (e.g. +0x90 -> innerOffset != rawY.innerOffset), that's rawPrevY
+                        if (rawYViaHolder && fc.viaHolder && fc.holderFieldOffset == rawYHolderOff) {
+                            if (!map.sdkFields.count("Entity.rawPrevY")) {
+                                RecordSdkFieldChain(map, "Entity.rawPrevY", "Entity", map.entityName, fc, 92, "static",
+                                                    "prevY field inside Entity Y coordinate holder");
+                            }
+                        } else if (!fc.viaHolder && !fc.cipherDesc.empty() && !map.sdkFields.count("Entity.rawPrevX")) {
+                            // Direct D field with XOR cipher on Entity that isn't rawX/rawZ/rawPrevZ -> rawPrevX candidate
+                            RecordSdkFieldChain(map, "Entity.rawPrevX", "Entity", map.entityName, fc, 90, "static",
+                                                "prevX encrypted D field getter inside Entity");
+                        }
+                    }
+
+                    // Fallback positional mapping if still missing rawX/Y/Z or rawPrevX/Y/Z
                     if (coordCalls.size() == 3) {
                         const char* curGetNames[3] = { "Entity.getX", "Entity.getY", "Entity.getZ" };
                         const char* curRawNames[3] = { "Entity.rawX", "Entity.rawY", "Entity.rawZ" };
@@ -1765,42 +1887,8 @@ void ResolveEntityBoneAndInterpolationStatic(StaticIndex& idx, StalzoneResolvedM
                                                  93, "static", "coordinate getter from Entity.getInterpolatedPosition");
                             }
                             const auto fc = ResolveFieldReturnedByMethod(idx, map.entityKlass, cg.name, cg.descriptor);
-                            if (fc.ok) {
+                            if (fc.ok && !map.sdkFields.count(curRawNames[axis])) {
                                 RecordSdkFieldChain(map, curRawNames[axis], "Entity", map.entityName, fc, 95, "static", "raw coordinate via Entity getter/holder");
-                            }
-                        }
-                        // Prev coordinates stored as 3 direct D getfields in lerp
-                        std::vector<CpMemberRef> prevFieldReads;
-                        for (const auto& ins : mb.insns) {
-                            if (ins.stdOp == 0xB4 && ins.memberRef.descriptor == "D") {
-                                prevFieldReads.push_back(ins.memberRef);
-                            }
-                        }
-                        if (prevFieldReads.size() >= 3) {
-                            const char* prevRoles[3] = { "Entity.rawPrevX", "Entity.rawPrevY", "Entity.rawPrevZ" };
-                            for (int axis = 0; axis < 3; ++axis) {
-                                const auto& pr = prevFieldReads[static_cast<std::size_t>(axis)];
-                                if (const auto* jf = LookupFieldInHierarchy(idx, map.entityKlass, pr.owner, pr.name, "D")) {
-                                    map.PutSdkField(prevRoles[axis], "Entity", map.entityName, jf->name, "D", jf->offset, false,
-                                                    93, "static", "prev coordinate read inside Entity.getInterpolatedPosition");
-                                }
-                            }
-                        }
-                    }
-                    // coordCalls pattern per axis: prev, cur, prev (or cur/prev pairs)
-                    if (coordCalls.size() == 9) {
-                        const char* prevRoles[3] = { "Entity.rawPrevX", "Entity.rawPrevY", "Entity.rawPrevZ" };
-                        const char* prevGetterNames[3] = { "Entity.getPrevX", "Entity.getPrevY", "Entity.getPrevZ" };
-                        for (int axis = 0; axis < 3; ++axis) {
-                            const auto& pg = coordCalls[static_cast<std::size_t>(axis) * 3];
-                            const auto* gm = idx.FindMethod(map.entityKlass, pg.name, pg.descriptor);
-                            map.PutSdkMethod(prevGetterNames[axis], "Entity", map.entityName, pg.name, pg.descriptor,
-                                             gm ? gm->method.flags : 0, gm ? gm->method.methodVa : 0,
-                                             gm ? gm->method.nmethodVa : 0, gm ? gm->method.codeSpan : 0,
-                                             95, "static", "prev coordinate getter from Entity.getInterpolatedPosition");
-                            const auto fc = ResolveFieldReturnedByMethod(idx, map.entityKlass, pg.name, pg.descriptor);
-                            if (fc.ok) {
-                                RecordSdkFieldChain(map, prevRoles[axis], "Entity", map.entityName, fc, 95, "static", "prev coordinate inside getter");
                             }
                         }
                     }
@@ -1808,7 +1896,11 @@ void ResolveEntityBoneAndInterpolationStatic(StaticIndex& idx, StalzoneResolvedM
                     if (map.worldKlass != 0) {
                         for (const auto& wm : idx.MethodsOf(map.worldKlass)) {
                             const auto wArgs = ArgDescriptorsOf(wm.method.descriptor);
-                            if (wArgs.empty() || wArgs[0] != "L" + map.entityName + ";") continue;
+                            bool takesEntity = false;
+                            for (const auto& wa : wArgs) {
+                                if (wa == "L" + map.entityName + ";") { takesEntity = true; break; }
+                            }
+                            if (!takesEntity) continue;
                             bool callsInterp = false;
                             for (const auto& wi : wm.insns) {
                                 if (wi.stdOp == 0xB6 && wi.memberRef.owner == map.entityName &&
@@ -1828,6 +1920,37 @@ void ResolveEntityBoneAndInterpolationStatic(StaticIndex& idx, StalzoneResolvedM
                     }
                     break;
                 }
+            }
+        }
+    }
+
+    // Extract Entity.rawPrevX / Entity.rawPrevY unconditionally from Entity ()D getters
+    if (map.entityKlass != 0) {
+        auto sameEntityFieldLoc = [&](const FieldChainResult& fc, std::string_view key) -> bool {
+            const auto it = map.sdkFields.find(std::string(key));
+            if (it == map.sdkFields.end()) return false;
+            if (fc.viaHolder != it->second.viaHolder) return false;
+            if (!fc.viaHolder) return fc.offset == it->second.offset;
+            return fc.holderFieldOffset == it->second.holderFieldOffset && fc.offset == it->second.innerFieldOffset;
+        };
+        const std::uint32_t rawYHolderOff = map.sdkFields.count("Entity.rawY") ? map.sdkFields["Entity.rawY"].holderFieldOffset : 0;
+        const bool rawYViaHolder = map.sdkFields.count("Entity.rawY") && map.sdkFields["Entity.rawY"].viaHolder;
+        for (const auto& em : idx.MethodsOf(map.entityKlass)) {
+            if (em.method.IsStatic() || em.method.descriptor != "()D") continue;
+            const auto fc = ResolveFieldReturnedByMethod(idx, map.entityKlass, em.method.name, "()D");
+            if (!fc.ok || fc.fieldDesc != "D") continue;
+            if (sameEntityFieldLoc(fc, "Entity.rawX") || sameEntityFieldLoc(fc, "Entity.rawY") ||
+                sameEntityFieldLoc(fc, "Entity.rawZ") || sameEntityFieldLoc(fc, "Entity.rawPrevZ")) {
+                continue;
+            }
+            if (rawYViaHolder && fc.viaHolder && fc.holderFieldOffset == rawYHolderOff) {
+                if (!map.sdkFields.count("Entity.rawPrevY")) {
+                    RecordSdkFieldChain(map, "Entity.rawPrevY", "Entity", map.entityName, fc, 92, "static",
+                                        "prevY field inside Entity Y coordinate holder");
+                }
+            } else if (!fc.viaHolder && !fc.cipherDesc.empty() && !map.sdkFields.count("Entity.rawPrevX")) {
+                RecordSdkFieldChain(map, "Entity.rawPrevX", "Entity", map.entityName, fc, 90, "static",
+                                    "prevX encrypted D field getter inside Entity");
             }
         }
     }
@@ -1861,6 +1984,318 @@ void ResolveEntityBoneAndInterpolationStatic(StaticIndex& idx, StalzoneResolvedM
     }
 }
 
+void ResolveInventoryItemsAndDetectorsStatic(StaticIndex& idx, StalzoneResolvedMap& map) {
+    // 1. InventoryPlayer, ItemStack, Item (supports both List/holder pattern in STALZONE and legacy ItemStack[] arrays)
+    if (map.entityPlayerKlass != 0) {
+        std::uintptr_t invKlass = 0;
+        std::string invName;
+        ResolvedFieldRef playerInvField{};
+        FieldChainResult playerInvChain{};
+        std::string stackName;
+        std::uintptr_t stackKlass = 0;
+        const MethodBody* playerInvGetter = nullptr;
+
+        // Pattern A (STALZONE / Kotlin holder): EntityPlayer zero-arg method returning L<Inv>; where Inv owns:
+        //   - field L<EntityPlayer>;
+        //   - field I (currentItem)
+        //   - field Ljava/util/List; (mainInventory)
+        //   - zero-arg getter ()L<ItemStack>; calling List.get(currentItem)
+        const std::string epDesc = "L" + map.entityPlayerName + ";";
+        for (const auto& mb : idx.MethodsOf(map.entityPlayerKlass)) {
+            if (mb.method.IsStatic() || !ArgDescriptorsOf(mb.method.descriptor).empty()) continue;
+            const std::string retCls = DescriptorInternalName(ReturnDescriptorOf(mb.method.descriptor));
+            if (retCls.empty() || retCls == map.entityPlayerName || retCls.rfind("java/", 0) == 0) continue;
+            const auto* ic = idx.PrimaryClass(retCls);
+            if (ic == nullptr) continue;
+
+            bool hasPlayerBackref = false;
+            std::vector<JavaField> intFields, listFields;
+            for (const auto& f : idx.FieldsOf(ic->klassVa)) {
+                if (f.IsStatic()) continue;
+                if (f.descriptor == epDesc) hasPlayerBackref = true;
+                else if (f.descriptor == "I") intFields.push_back(f);
+                else if (f.descriptor == "Ljava/util/List;") listFields.push_back(f);
+            }
+            if (!hasPlayerBackref || intFields.empty() || listFields.empty()) continue;
+
+            for (const auto& im : idx.MethodsOf(ic->klassVa)) {
+                if (im.method.IsStatic() || !ArgDescriptorsOf(im.method.descriptor).empty()) continue;
+                const std::string stCls = DescriptorInternalName(ReturnDescriptorOf(im.method.descriptor));
+                if (stCls.empty() || stCls == map.entityPlayerName || stCls.rfind("java/", 0) == 0) continue;
+                bool readsList = false, readsInt = false, callsListGet = false;
+                for (const auto& ins : im.insns) {
+                    if (ins.stdOp == 0xB4 && ins.memberRef.owner == retCls && ins.memberRef.descriptor == "Ljava/util/List;") readsList = true;
+                    if (ins.stdOp == 0xB4 && ins.memberRef.owner == retCls && ins.memberRef.descriptor == "I") readsInt = true;
+                    if (ins.stdOp == 0xB9 && ins.memberRef.owner == "java/util/List" && ins.memberRef.name == "get") callsListGet = true;
+                }
+                if (readsList && readsInt && callsListGet) {
+                    if (const auto* sc = idx.PrimaryClass(stCls)) {
+                        invKlass = ic->klassVa;
+                        invName = retCls;
+                        stackKlass = sc->klassVa;
+                        stackName = stCls;
+                        playerInvGetter = &mb;
+                        playerInvChain = ResolveFieldReturnedByMethod(idx, map.entityPlayerKlass, mb.method.name, mb.method.descriptor);
+                        break;
+                    }
+                }
+            }
+            if (invKlass != 0) break;
+        }
+
+        // Pattern B (legacy): EntityPlayer field owning >= 2 [L<ItemStack>; arrays
+        if (invKlass == 0) {
+            for (const auto& pf : idx.FieldsOf(map.entityPlayerKlass)) {
+                if (pf.IsStatic() || pf.descriptor.front() != 'L') continue;
+                const std::string cname = DescriptorInternalName(pf.descriptor);
+                const auto* ic = idx.PrimaryClass(cname);
+                if (ic == nullptr) continue;
+                std::unordered_map<std::string, int> arrCounts;
+                for (const auto& f : idx.FieldsOf(ic->klassVa)) {
+                    if (!f.IsStatic() && f.descriptor.rfind("[L", 0) == 0 && f.descriptor.back() == ';') {
+                        ++arrCounts[f.descriptor.substr(2, f.descriptor.size() - 3)];
+                    }
+                }
+                for (const auto& [elem, cnt] : arrCounts) {
+                    if (cnt >= 2) {
+                        const auto* sc = idx.PrimaryClass(elem);
+                        if (sc != nullptr) {
+                            bool hasStackFields = false;
+                            for (const auto& sf : idx.FieldsOf(sc->klassVa)) {
+                                if (!sf.IsStatic() && sf.descriptor == "I") { hasStackFields = true; break; }
+                            }
+                            if (hasStackFields) {
+                                invKlass = ic->klassVa;
+                                invName = cname;
+                                playerInvField = ResolvedFieldRef{ pf.name, pf.descriptor, pf.offset, false, 0 };
+                                stackKlass = sc->klassVa;
+                                stackName = elem;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (invKlass != 0) break;
+            }
+        }
+
+        if (invKlass != 0) {
+            map.PutSdkClass("InventoryPlayer", invName, invKlass, 95, "static", "Inventory class owned by EntityPlayer");
+            if (playerInvGetter != nullptr) {
+                map.PutSdkMethod("EntityPlayer.getInventory", "EntityPlayer", map.entityPlayerName,
+                                 playerInvGetter->method.name, playerInvGetter->method.descriptor,
+                                 playerInvGetter->method.flags, playerInvGetter->method.methodVa,
+                                 playerInvGetter->method.nmethodVa, playerInvGetter->method.codeSpan,
+                                 95, "static", "()InventoryPlayer on EntityPlayer");
+            }
+            if (playerInvChain.ok) {
+                RecordSdkFieldChain(map, "EntityPlayer.inventory", "EntityPlayer", map.entityPlayerName, playerInvChain,
+                                    94, "static", "InventoryPlayer chain on EntityPlayer");
+            } else if (!playerInvField.name.empty()) {
+                map.PutSdkField("EntityPlayer.inventory", "EntityPlayer", map.entityPlayerName,
+                                playerInvField.name, playerInvField.descriptor, playerInvField.offset, false,
+                                92, "static", "InventoryPlayer field on EntityPlayer");
+            }
+
+            if (stackKlass != 0) {
+                map.PutSdkClass("ItemStack", stackName, stackKlass, 95, "static", "ItemStack element of InventoryPlayer");
+
+                // InventoryPlayer mainInventory / armorMap / arrays
+                for (const auto& inf : idx.FieldsOf(invKlass)) {
+                    if (inf.IsStatic()) continue;
+                    if (inf.descriptor == "Ljava/util/List;" && !map.sdkFields.count("InventoryPlayer.mainInventory")) {
+                        map.PutSdkField("InventoryPlayer.mainInventory", "InventoryPlayer", invName,
+                                        inf.name, inf.descriptor, inf.offset, false, 94, "static", "List<ItemStack> inventory slots");
+                    } else if (inf.descriptor == "Ljava/util/Map;" && !map.sdkFields.count("InventoryPlayer.armorMap")) {
+                        map.PutSdkField("InventoryPlayer.armorMap", "InventoryPlayer", invName,
+                                        inf.name, inf.descriptor, inf.offset, false, 90, "static", "Map<Integer, List<ItemStack>> equipment");
+                    } else if (inf.descriptor == "[L" + stackName + ";") {
+                        if (!map.sdkFields.count("InventoryPlayer.mainInventory")) {
+                            map.PutSdkField("InventoryPlayer.mainInventory", "InventoryPlayer", invName,
+                                            inf.name, inf.descriptor, inf.offset, false, 86, "static", "ItemStack[] inventory array");
+                        } else if (!map.sdkFields.count("InventoryPlayer.armorInventory")) {
+                            map.PutSdkField("InventoryPlayer.armorInventory", "InventoryPlayer", invName,
+                                            inf.name, inf.descriptor, inf.offset, false, 86, "static", "ItemStack[] armor array");
+                        }
+                    }
+                }
+
+                // InventoryPlayer.getCurrentItem / getStackInSlot / currentItem
+                for (const auto& im : idx.MethodsOf(invKlass)) {
+                    if (im.method.IsStatic()) continue;
+                    if (im.method.descriptor == "()L" + stackName + ";" && !map.sdkMethods.count("InventoryPlayer.getCurrentItem")) {
+                        map.PutSdkMethod("InventoryPlayer.getCurrentItem", "InventoryPlayer", invName,
+                                         im.method.name, im.method.descriptor, im.method.flags, im.method.methodVa,
+                                         im.method.nmethodVa, im.method.codeSpan, 95, "static", "()ItemStack using currentItem slot");
+                        for (const auto& ins : im.insns) {
+                            if (ins.stdOp == 0xB4 && ins.memberRef.owner == invName && ins.memberRef.descriptor == "I") {
+                                if (const auto* cf = LookupDeclaredField(idx, invKlass, ins.memberRef.name, "I")) {
+                                    map.PutSdkField("InventoryPlayer.currentItem", "InventoryPlayer", invName,
+                                                    cf->name, "I", cf->offset, false, 95, "static", "selected hotbar slot index read by getCurrentItem");
+                                }
+                            }
+                        }
+                    } else if (im.method.descriptor == "(I)L" + stackName + ";" && !map.sdkMethods.count("InventoryPlayer.getStackInSlot")) {
+                        map.PutSdkMethod("InventoryPlayer.getStackInSlot", "InventoryPlayer", invName,
+                                         im.method.name, im.method.descriptor, im.method.flags, im.method.methodVa,
+                                         im.method.nmethodVa, im.method.codeSpan, 92, "static", "(I)ItemStack slot accessor");
+                    }
+                }
+
+                // ItemStack.getDisplayName (prefer method referencing traits/getItem or longest non-trivial ()String)
+                const MethodBody* bestDisplayName = nullptr;
+                for (const auto& sm : idx.MethodsOf(stackKlass)) {
+                    if (sm.method.IsStatic() || sm.method.descriptor != "()Ljava/lang/String;" || sm.method.name == "toString") continue;
+                    if (bestDisplayName == nullptr || sm.insns.size() > bestDisplayName->insns.size()) {
+                        bestDisplayName = &sm;
+                    }
+                }
+                if (bestDisplayName != nullptr) {
+                    map.PutSdkMethod("ItemStack.getDisplayName", "ItemStack", stackName, bestDisplayName->method.name,
+                                     bestDisplayName->method.descriptor, bestDisplayName->method.flags,
+                                     bestDisplayName->method.methodVa, bestDisplayName->method.nmethodVa,
+                                     bestDisplayName->method.codeSpan, 88, "static", "ItemStack ()String display name");
+                }
+
+                // ItemStack.getItem -> Item class (owning static [LItem; registry table)
+                for (const auto& sm : idx.MethodsOf(stackKlass)) {
+                    if (sm.method.IsStatic() || !ArgDescriptorsOf(sm.method.descriptor).empty()) continue;
+                    const std::string itCls = DescriptorInternalName(ReturnDescriptorOf(sm.method.descriptor));
+                    if (itCls.empty() || itCls == stackName || itCls.rfind("java/", 0) == 0) continue;
+                    const auto* ic = idx.PrimaryClass(itCls);
+                    if (ic == nullptr) continue;
+                    const JavaField* regArr = nullptr;
+                    for (const auto& itf : idx.FieldsOf(ic->klassVa)) {
+                        if (itf.IsStatic() && itf.descriptor == "[L" + itCls + ";") {
+                            regArr = &itf;
+                            break;
+                        }
+                    }
+                    if (regArr != nullptr) {
+                        map.PutSdkClass("Item", itCls, ic->klassVa, 95, "static", "Item base class returned by ItemStack.getItem");
+                        map.PutSdkMethod("ItemStack.getItem", "ItemStack", stackName, sm.method.name, sm.method.descriptor,
+                                         sm.method.flags, sm.method.methodVa, sm.method.nmethodVa, sm.method.codeSpan,
+                                         95, "static", "()Item via static Item[] registry");
+                        map.PutSdkField("Item.registryArray", "Item", itCls, regArr->name, regArr->descriptor, regArr->offset,
+                                        true, 95, "static", "static Item[] table indexed by itemId");
+                        for (const auto& itf : idx.FieldsOf(ic->klassVa)) {
+                            if (!itf.IsStatic() && itf.descriptor == "I") {
+                                // Check getter referencing Item.<init>(I)V pattern
+                                if (const auto* idGet = [&]() -> const MethodBody* {
+                                    for (const auto& m2 : idx.MethodsOf(ic->klassVa)) {
+                                        if (!m2.method.IsStatic() && m2.method.descriptor == "()I") {
+                                            for (const auto& ins : m2.insns) {
+                                                if (ins.stdOp == 0xB4 && ins.memberRef.owner == itCls &&
+                                                    ins.memberRef.name == itf.name && ins.memberRef.descriptor == "I") {
+                                                    return &m2;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    return nullptr;
+                                }()) {
+                                    // ItemStack.(I) method returning ()I backed by field?
+                                    (void)idGet;
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+                // ItemStack.getStackSize / damage (S field returned by ()I)
+                for (const auto& sm : idx.MethodsOf(stackKlass)) {
+                    if (!sm.method.IsStatic() && sm.method.descriptor == "()I" && sm.insns.size() <= 6) {
+                        for (const auto& ins : sm.insns) {
+                            if (ins.stdOp == 0xB4 && ins.memberRef.owner == stackName && ins.memberRef.descriptor == "S") {
+                                if (const auto* sf = LookupDeclaredField(idx, stackKlass, ins.memberRef.name, "S")) {
+                                    map.PutSdkField("ItemStack.damageOrMeta", "ItemStack", stackName, sf->name, "S", sf->offset,
+                                                    false, 88, "static", "short metadata/damage read by ()I");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. EntityItem (dropped items/artifacts within tracking range)
+    if (!map.entityName.empty()) {
+        std::uintptr_t entityItemVa = 0;
+        std::string entityItemReason;
+        for (const char* anchor : { "PickupDelay", "EntityItem_Item" }) {
+            for (std::uintptr_t kva : idx.ClassesWithString(anchor)) {
+                if (idx.InheritsFrom(kva, map.entityName)) {
+                    entityItemVa = kva;
+                    entityItemReason = std::string("Entity subclass with \"") + anchor + "\" string";
+                    break;
+                }
+            }
+            if (entityItemVa != 0) break;
+        }
+        if (entityItemVa == 0 && map.sdkClasses.count("ItemStack")) {
+            const std::string stDesc = "L" + map.sdkClasses["ItemStack"].className + ";";
+            const std::string stRetDesc = "()" + stDesc;
+            for (std::uintptr_t sub : idx.SubclassesRecursive(map.entityName)) {
+                if (idx.InheritsFrom(sub, map.livingBaseName)) continue; // dropped item is direct Entity, not Living
+                bool hasStackGetter = false;
+                for (const auto& em : idx.MethodsOf(sub)) {
+                    if (!em.method.IsStatic() && em.method.descriptor == stRetDesc) { hasStackGetter = true; break; }
+                }
+                if (!hasStackGetter) {
+                    for (const auto& ef : idx.FieldsOf(sub)) {
+                        if (!ef.IsStatic() && ef.descriptor == stDesc) { hasStackGetter = true; break; }
+                    }
+                }
+                if (hasStackGetter) {
+                    entityItemVa = sub;
+                    entityItemReason = "non-living Entity subclass owning/returning ItemStack";
+                    break;
+                }
+            }
+        }
+        if (entityItemVa != 0) {
+            const std::string kn = idx.Jvm().ReadKlassName(entityItemVa);
+            map.PutSdkClass("EntityItem", kn, entityItemVa, 95, "static", entityItemReason);
+            if (map.sdkClasses.count("ItemStack")) {
+                const std::string stDesc = "()L" + map.sdkClasses["ItemStack"].className + ";";
+                for (const auto& em : idx.MethodsOf(entityItemVa)) {
+                    if (!em.method.IsStatic() && em.method.descriptor == stDesc) {
+                        map.PutSdkMethod("EntityItem.getEntityItem", "EntityItem", kn, em.method.name, em.method.descriptor,
+                                         em.method.flags, em.method.methodVa, em.method.nmethodVa, em.method.codeSpan,
+                                         92, "static", "()ItemStack on EntityItem");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Artifact / Signal Detector classes
+    for (std::uintptr_t kva : idx.ClassesWithString("tickDetectors")) {
+        map.PutSdkClass("DetectorManager", idx.Jvm().ReadKlassName(kva), kva, 93, "static", "\"tickDetectors\" string anchor");
+        break;
+    }
+    const std::string itemClsName = map.sdkClasses.count("Item") ? map.sdkClasses["Item"].className : "";
+    for (std::uintptr_t kva : idx.ClassesWithString("ItemTraitSignalDetector")) {
+        map.PutSdkClass("SignalDetectorItem", idx.Jvm().ReadKlassName(kva), kva, 94, "static", "\"ItemTraitSignalDetector\" trait anchor");
+        break;
+    }
+    if (!map.sdkClasses.count("SignalDetectorItem") && !itemClsName.empty()) {
+        for (std::uintptr_t kva : idx.ClassesWithStringContaining("SignalDetector")) {
+            if (idx.InheritsFrom(kva, itemClsName)) {
+                map.PutSdkClass("SignalDetectorItem", idx.Jvm().ReadKlassName(kva), kva, 93, "static", "Item subclass with \"SignalDetector\" anchor");
+                break;
+            }
+        }
+    }
+    for (std::uintptr_t kva : idx.ClassesWithStringContaining("metal_detector.info.active_scan_angle")) {
+        map.PutSdkClass("MetalDetectorInfo", idx.Jvm().ReadKlassName(kva), kva, 92, "static", "\"metal_detector.info.active_scan_angle\" string");
+        break;
+    }
+}
+
 } // namespace
 
 void SdkResolvers::RunAll(
@@ -1877,6 +2312,7 @@ void SdkResolvers::RunAll(
     ResolveAffiliationStatic(idx, map);
     ResolveSkeletonAndBonesStatic(idx, map);
     ResolveEntityBoneAndInterpolationStatic(idx, map);
+    ResolveInventoryItemsAndDetectorsStatic(idx, map);
 
     if (verbose) {
         std::printf("[sdk] Hybrid resolvers finished: %zu classes, %zu methods, %zu fields (%zu dynamic/child-loader classes)\n",

@@ -42,6 +42,13 @@ public:
         StalzoneResolvedMap& ioMap,
         bool verbose = true
     );
+
+    // Live validation pass checking resolved offsets & codecs on running process
+    static bool RunLiveVerification(
+        JvmRuntime& rt,
+        const StalzoneResolver& resolver,
+        const StalzoneResolvedMap& map
+    );
 };
 
 } // namespace szd

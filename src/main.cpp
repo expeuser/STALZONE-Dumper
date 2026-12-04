@@ -45,6 +45,7 @@ struct CliOptions {
     bool dumpStrings = false;
     std::string outStringsPath = "sz_strings.txt";
     bool watch = false;
+    bool verify = false;
     bool collect = false;
     std::uint32_t collectSec = 5;
     std::string collectCachePath = "sz_collect_cache.txt";
@@ -82,6 +83,7 @@ void PrintHelp(const char* argv0) {
         "  --strings [path]      Dump full decrypted strings.dat table (default: sz_strings.txt)\n"
         "  --collect [sec]       Poll live ClassLoaders for dynamically/temporarily loaded classes (default: 5s)\n"
         "  --collect-cache <p>   Accumulated dynamic classes file (default: sz_collect_cache.txt)\n"
+        "  --verify              Run live verification checks (XYZ/yaw/pitch/HP/World/Matrices) after resolving\n"
         "  --watch               Live terminal watch loop for LocalPlayer/World/Entities/Matrices (Ctrl+C exits)\n\n"
         "Cache & output (relative paths resolve next to sz_dumper.exe):\n"
         "  --cache <path>        HotSpot layout cache JSON (default: jvm_layout_cache.json)\n"
@@ -186,6 +188,8 @@ bool ParseArgs(int argc, char** argv, CliOptions& opts, std::string& outErr) {
             }
         } else if (arg == "--watch") {
             opts.watch = true;
+        } else if (arg == "--verify") {
+            opts.verify = true;
         } else if (arg == "--collect") {
             opts.collect = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
@@ -598,11 +602,16 @@ int main(int argc, char** argv) {
         }
     }
 
+    bool verifyOk = true;
+    if (opts.verify) {
+        verifyOk = szd::SdkExporter::RunLiveVerification(rt, resolver, resolved);
+    }
+
     if (opts.watch) {
         resolver.WatchLiveLoop(resolved);
     } else {
         PauseIfOwnConsole();
     }
 
-    return ok ? 0 : 7;
+    return (ok && verifyOk) ? 0 : 7;
 }
