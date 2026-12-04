@@ -256,10 +256,7 @@ std::vector<DecodedInsn> BytecodeDecoder::Decode(
         const std::uint16_t rawBe = (width == 1) ? operandPtr[0] : ReadBe16(operandPtr);
 
         if (stdOp == 0x12 || stdOp == 0x13 || stdOp == 0x14) {
-            std::uint16_t idx = rawBe;
-            if ((stdOp == 0x12 || stdOp == 0x13) && cp->hasCache && rawLe < cp->referenceMap.size() && cp->referenceMap[rawLe] != 0) {
-                idx = cp->referenceMap[rawLe];
-            }
+            const std::uint16_t idx = rawBe;
             outCpIdx = idx;
             if (auto sit = cp->strings.find(idx); sit != cp->strings.end()) outStr = sit->second;
             if (auto cit = cp->classes.find(idx); cit != cp->classes.end()) outType = cit->second;
@@ -322,8 +319,14 @@ std::vector<DecodedInsn> BytecodeDecoder::Decode(
                     d.cpIdx = cp->referenceMap[ridx];
                     if (auto sit = cp->strings.find(d.cpIdx); sit != cp->strings.end()) d.stringVal = sit->second;
                     if (auto cit = cp->classes.find(d.cpIdx); cit != cp->classes.end()) d.typeName = cit->second;
-                    if (auto iit = cp->ints.find(d.cpIdx); iit != cp->ints.end()) d.intVal = iit->second;
-                    if (auto fit = cp->floats.find(d.cpIdx); fit != cp->floats.end()) d.floatVal = fit->second;
+                    if (auto iit = cp->ints.find(d.cpIdx); iit != cp->ints.end()) {
+                        d.intVal = iit->second;
+                        d.isNumericConst = d.stringVal.empty() && d.typeName.empty();
+                    }
+                    if (auto fit = cp->floats.find(d.cpIdx); fit != cp->floats.end()) {
+                        d.floatVal = fit->second;
+                        d.isNumericConst = d.stringVal.empty() && d.typeName.empty();
+                    }
                 }
             }
             out.push_back(std::move(d));
@@ -435,6 +438,8 @@ std::vector<DecodedInsn> BytecodeDecoder::Decode(
             if (def > 0 && cursor + def < code.size()) {
                 maxTarget = (std::max)(maxTarget, static_cast<std::uint32_t>(cursor + def));
             }
+            std::int32_t defPc = static_cast<std::int32_t>(pc) + def;
+            std::vector<std::pair<std::int32_t, std::int32_t>> cases;
             if (sOp == 0xAA) {
                 if (p + 12 > code.size()) break;
                 const std::int32_t lo = ReadBeS32(&code[p + 4]);
@@ -443,22 +448,27 @@ std::vector<DecodedInsn> BytecodeDecoder::Decode(
                 if (hi < lo || static_cast<std::int64_t>(hi) - lo > 100000) break;
                 const std::size_t cnt = static_cast<std::size_t>(hi - lo) + 1;
                 if (p + cnt * 4 > code.size()) break;
+                cases.reserve(cnt);
                 for (std::size_t k = 0; k < cnt; ++k) {
                     const std::int32_t off = ReadBeS32(&code[p + k * 4]);
                     if (off > 0 && cursor + off < code.size()) {
                         maxTarget = (std::max)(maxTarget, static_cast<std::uint32_t>(cursor + off));
                     }
+                    cases.emplace_back(lo + static_cast<std::int32_t>(k), static_cast<std::int32_t>(pc) + off);
                 }
                 p += cnt * 4;
             } else {
                 const std::int32_t nPairs = ReadBeS32(&code[p + 4]);
                 p += 8;
                 if (nPairs < 0 || nPairs > 100000 || p + static_cast<std::size_t>(nPairs) * 8 > code.size()) break;
+                cases.reserve(static_cast<std::size_t>(nPairs));
                 for (std::int32_t k = 0; k < nPairs; ++k) {
+                    const std::int32_t key = ReadBeS32(&code[p + k * 8]);
                     const std::int32_t off = ReadBeS32(&code[p + k * 8 + 4]);
                     if (off > 0 && cursor + off < code.size()) {
                         maxTarget = (std::max)(maxTarget, static_cast<std::uint32_t>(cursor + off));
                     }
+                    cases.emplace_back(key, static_cast<std::int32_t>(pc) + off);
                 }
                 p += static_cast<std::size_t>(nPairs) * 8;
             }
@@ -467,6 +477,8 @@ std::vector<DecodedInsn> BytecodeDecoder::Decode(
             d.rawOp = op;
             d.stdOp = sOp;
             d.length = static_cast<std::uint8_t>((std::min<std::size_t>)(255, p - cursor));
+            d.switchDefaultPc = defPc;
+            d.switchCases = std::move(cases);
             out.push_back(std::move(d));
             lastStdOp = sOp;
             cursor = p;
@@ -528,7 +540,9 @@ std::vector<DecodedInsn> BytecodeDecoder::Decode(
             resolveRef(ent.stdOp, &code[cursor + 1], (ent.stdOp == 0x12) ? 1 : 2,
                        d.cpIdx, d.memberRef, d.stringVal, d.typeName, d.intVal, d.floatVal, d.longVal, d.doubleVal);
             if (ent.stdOp == 0x12 || ent.stdOp == 0x13 || ent.stdOp == 0x14) {
-                d.isNumericConst = d.stringVal.empty() && d.typeName.empty();
+                d.isNumericConst = (cp != nullptr) &&
+                    (cp->ints.count(d.cpIdx) || cp->floats.count(d.cpIdx) ||
+                     cp->longs.count(d.cpIdx) || cp->doubles.count(d.cpIdx));
             }
         } else if (ent.stdOp >= 0x15 && ent.stdOp <= 0x19) {
             d.isLocalLoad = true;
@@ -954,6 +968,321 @@ const StaticIndex::DecodedMethodBody* StaticIndex::FindMethod(
         }
     }
     return nullptr;
+}
+
+StaticIndex::HolderDispatchHit StaticIndex::TraceHolderDispatchField(
+    std::uintptr_t implKlassVa,
+    std::string_view methodName,
+    std::string_view methodDesc,
+    std::int32_t c0,
+    std::int32_t c1
+) {
+    HolderDispatchHit hit{};
+    const DecodedMethodBody* mb = FindMethod(implKlassVa, methodName, methodDesc);
+    if (mb == nullptr || mb->insns.empty()) return hit;
+
+    const auto& insns = mb->insns;
+    std::unordered_map<std::uint32_t, std::size_t> pcToIdx;
+    pcToIdx.reserve(insns.size());
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+        pcToIdx.try_emplace(insns[i].pc, i);
+    }
+
+    struct SimVal {
+        enum class Kind { Unknown, This, Int, Field } kind = Kind::Unknown;
+        std::int32_t iv = 0;
+        CpMemberRef fieldRef;
+        CpMemberRef cipherRef;
+        bool hasCipher = false;
+    };
+
+    std::array<SimVal, 64> locals{};
+    locals[0].kind = SimVal::Kind::This;
+    locals[1].kind = SimVal::Kind::Int;
+    locals[1].iv = c0;
+    locals[2].kind = SimVal::Kind::Int;
+    locals[2].iv = c1;
+
+    std::vector<SimVal> stack;
+    stack.reserve(32);
+
+    auto pop = [&]() -> SimVal {
+        if (stack.empty()) return SimVal{};
+        SimVal v = std::move(stack.back());
+        stack.pop_back();
+        return v;
+    };
+
+    auto countArgs = [](std::string_view desc, bool& outVoidRet) -> int {
+        outVoidRet = false;
+        const auto open = desc.find('(');
+        const auto close = desc.find(')');
+        if (open == std::string_view::npos || close == std::string_view::npos || close < open) return -1;
+        outVoidRet = (close + 1 < desc.size() && desc[close + 1] == 'V');
+        int argc = 0;
+        for (std::size_t k = open + 1; k < close; ++k) {
+            while (k < close && desc[k] == '[') ++k;
+            if (k >= close) break;
+            if (desc[k] == 'L') {
+                const auto semi = desc.find(';', k);
+                if (semi == std::string_view::npos || semi >= close) return -1;
+                k = semi;
+            }
+            ++argc;
+        }
+        return argc;
+    };
+
+    std::size_t ip = 0;
+    for (int step = 0; step < 2048 && ip < insns.size(); ++step) {
+        const DecodedInsn& ins = insns[ip];
+        const std::uint8_t op = ins.stdOp;
+
+        if (ins.isNumericConst) {
+            SimVal v{};
+            v.kind = (op == 0x09 || op == 0x0A || (op >= 0x0B && op <= 0x0F)) ? SimVal::Kind::Unknown : SimVal::Kind::Int;
+            if (op == 0x12 || op == 0x13) {
+                // Only mark Int if intVal was from cp->ints (float literals leave iv=0 and are treated Unknown for int branches)
+                if (ins.intVal != 0 || ins.floatVal == 0.0f) v.kind = SimVal::Kind::Int;
+            }
+            v.iv = ins.intVal;
+            stack.push_back(v);
+            ++ip;
+            continue;
+        }
+        if (op == 0x12 || op == 0x13 || op == 0x14 || op == 0x01) {
+            stack.push_back(SimVal{});
+            ++ip;
+            continue;
+        }
+        if (ins.isLocalLoad) {
+            const std::size_t slot = static_cast<std::size_t>(ins.intVal);
+            stack.push_back(slot < locals.size() ? locals[slot] : SimVal{});
+            ++ip;
+            continue;
+        }
+        if (ins.isLocalStore) {
+            const std::size_t slot = static_cast<std::size_t>(ins.intVal);
+            SimVal v = pop();
+            if (slot < locals.size()) locals[slot] = std::move(v);
+            ++ip;
+            continue;
+        }
+        if (op == 0x57 || op == 0x58) { // pop / pop2
+            (void)pop();
+            ++ip;
+            continue;
+        }
+        if (op == 0x59) { // dup
+            if (!stack.empty()) stack.push_back(stack.back());
+            ++ip;
+            continue;
+        }
+        if (op == 0x5F) { // swap
+            if (stack.size() >= 2) std::swap(stack[stack.size() - 1], stack[stack.size() - 2]);
+            ++ip;
+            continue;
+        }
+        if (op == 0x84) { // iinc slot
+            const std::size_t slot = static_cast<std::size_t>(ins.intVal);
+            if (slot < locals.size()) locals[slot].kind = SimVal::Kind::Unknown;
+            ++ip;
+            continue;
+        }
+        if (op == 0x60 || op == 0x64 || op == 0x68 || op == 0x6C || op == 0x70 ||
+            op == 0x78 || op == 0x7A || op == 0x7C || op == 0x7E || op == 0x80 || op == 0x82) {
+            // 32-bit int binary ops
+            const SimVal rhs = pop();
+            const SimVal lhs = pop();
+            SimVal out{};
+            if (lhs.kind == SimVal::Kind::Int && rhs.kind == SimVal::Kind::Int) {
+                const std::uint32_t ul = static_cast<std::uint32_t>(lhs.iv);
+                const std::uint32_t ur = static_cast<std::uint32_t>(rhs.iv);
+                out.kind = SimVal::Kind::Int;
+                switch (op) {
+                case 0x60: out.iv = static_cast<std::int32_t>(ul + ur); break;
+                case 0x64: out.iv = static_cast<std::int32_t>(ul - ur); break;
+                case 0x68: out.iv = static_cast<std::int32_t>(ul * ur); break;
+                case 0x6C: out.iv = (rhs.iv != 0) ? (lhs.iv / rhs.iv) : 0; if (rhs.iv == 0) out.kind = SimVal::Kind::Unknown; break;
+                case 0x70: out.iv = (rhs.iv != 0) ? (lhs.iv % rhs.iv) : 0; if (rhs.iv == 0) out.kind = SimVal::Kind::Unknown; break;
+                case 0x78: out.iv = static_cast<std::int32_t>(ul << (ur & 31U)); break;
+                case 0x7A: out.iv = lhs.iv >> (ur & 31U); break;
+                case 0x7C: out.iv = static_cast<std::int32_t>(ul >> (ur & 31U)); break;
+                case 0x7E: out.iv = lhs.iv & rhs.iv; break;
+                case 0x80: out.iv = lhs.iv | rhs.iv; break;
+                case 0x82: out.iv = lhs.iv ^ rhs.iv; break;
+                default: out.kind = SimVal::Kind::Unknown; break;
+                }
+            } else if (lhs.kind == SimVal::Kind::Field) {
+                out = lhs;
+            } else if (rhs.kind == SimVal::Kind::Field) {
+                out = rhs;
+            }
+            stack.push_back(std::move(out));
+            ++ip;
+            continue;
+        }
+        if (op == 0x74) { // ineg
+            SimVal v = pop();
+            if (v.kind == SimVal::Kind::Int) v.iv = static_cast<std::int32_t>(0U - static_cast<std::uint32_t>(v.iv));
+            stack.push_back(std::move(v));
+            ++ip;
+            continue;
+        }
+        if ((op >= 0x61 && op <= 0x73) || (op >= 0x75 && op <= 0x83)) {
+            if (op == 0x75 || op == 0x76 || op == 0x77) {
+                SimVal v = pop();
+                stack.push_back(v.kind == SimVal::Kind::Field ? v : SimVal{});
+            } else {
+                const SimVal rhs = pop();
+                const SimVal lhs = pop();
+                stack.push_back(lhs.kind == SimVal::Kind::Field ? lhs : (rhs.kind == SimVal::Kind::Field ? rhs : SimVal{}));
+            }
+            ++ip;
+            continue;
+        }
+        if (op >= 0x85 && op <= 0x93) { // numeric conversions: preserve field tag
+            SimVal v = pop();
+            stack.push_back(v.kind == SimVal::Kind::Field ? v : SimVal{});
+            ++ip;
+            continue;
+        }
+        if (op == 0xB2) { // getstatic
+            SimVal fv{};
+            if (ins.memberRef.valid) {
+                fv.kind = SimVal::Kind::Field;
+                fv.fieldRef = ins.memberRef;
+            }
+            stack.push_back(std::move(fv));
+            ++ip;
+            continue;
+        }
+        if (op == 0xB4) { // getfield
+            const SimVal obj = pop();
+            SimVal fv{};
+            if (obj.kind == SimVal::Kind::This && ins.memberRef.valid) {
+                fv.kind = SimVal::Kind::Field;
+                fv.fieldRef = ins.memberRef;
+            }
+            stack.push_back(std::move(fv));
+            ++ip;
+            continue;
+        }
+        if (op >= 0xB6 && op <= 0xB9) { // invokevirtual / invokespecial / invokestatic / invokeinterface
+            bool isVoid = false;
+            const int nArgs = countArgs(ins.memberRef.descriptor, isVoid);
+            if (nArgs < 0) return hit;
+            std::vector<SimVal> args;
+            args.reserve(static_cast<std::size_t>(nArgs));
+            for (int a = 0; a < nArgs; ++a) args.push_back(pop());
+            if (op != 0xB8) (void)pop(); // receiver
+            if (!isVoid) {
+                SimVal ret{};
+                for (const auto& av : args) {
+                    if (av.kind == SimVal::Kind::Field) {
+                        ret = av;
+                        if (ins.memberRef.valid && !ret.hasCipher) {
+                            ret.cipherRef = ins.memberRef;
+                            ret.hasCipher = true;
+                        }
+                        break;
+                    }
+                }
+                stack.push_back(std::move(ret));
+            }
+            ++ip;
+            continue;
+        }
+        if (op == 0xA7 || op == 0xC8) { // goto / goto_w
+            const std::uint32_t targetPc = static_cast<std::uint32_t>(static_cast<std::int32_t>(ins.pc) + ins.intVal);
+            const auto it = pcToIdx.find(targetPc);
+            if (it == pcToIdx.end()) return hit;
+            ip = it->second;
+            continue;
+        }
+        if (op >= 0x99 && op <= 0x9E) { // unary int branches
+            const SimVal v = pop();
+            if (v.kind != SimVal::Kind::Int) return hit;
+            bool take = false;
+            switch (op) {
+            case 0x99: take = (v.iv == 0); break;
+            case 0x9A: take = (v.iv != 0); break;
+            case 0x9B: take = (v.iv < 0); break;
+            case 0x9C: take = (v.iv >= 0); break;
+            case 0x9D: take = (v.iv > 0); break;
+            case 0x9E: take = (v.iv <= 0); break;
+            default: break;
+            }
+            if (take) {
+                const std::uint32_t targetPc = static_cast<std::uint32_t>(static_cast<std::int32_t>(ins.pc) + ins.intVal);
+                const auto it = pcToIdx.find(targetPc);
+                if (it == pcToIdx.end()) return hit;
+                ip = it->second;
+            } else {
+                ++ip;
+            }
+            continue;
+        }
+        if (op >= 0x9F && op <= 0xA4) { // binary int branches
+            const SimVal rhs = pop();
+            const SimVal lhs = pop();
+            if (lhs.kind != SimVal::Kind::Int || rhs.kind != SimVal::Kind::Int) return hit;
+            bool take = false;
+            switch (op) {
+            case 0x9F: take = (lhs.iv == rhs.iv); break;
+            case 0xA0: take = (lhs.iv != rhs.iv); break;
+            case 0xA1: take = (lhs.iv < rhs.iv); break;
+            case 0xA2: take = (lhs.iv >= rhs.iv); break;
+            case 0xA3: take = (lhs.iv > rhs.iv); break;
+            case 0xA4: take = (lhs.iv <= rhs.iv); break;
+            default: break;
+            }
+            if (take) {
+                const std::uint32_t targetPc = static_cast<std::uint32_t>(static_cast<std::int32_t>(ins.pc) + ins.intVal);
+                const auto it = pcToIdx.find(targetPc);
+                if (it == pcToIdx.end()) return hit;
+                ip = it->second;
+            } else {
+                ++ip;
+            }
+            continue;
+        }
+        if (op == 0xAA || op == 0xAB) { // tableswitch / lookupswitch
+            const SimVal key = pop();
+            if (key.kind != SimVal::Kind::Int) return hit;
+            std::int32_t targetPc = ins.switchDefaultPc;
+            for (const auto& [ck, cpc] : ins.switchCases) {
+                if (ck == key.iv) { targetPc = cpc; break; }
+            }
+            if (targetPc < 0) return hit;
+            const auto it = pcToIdx.find(static_cast<std::uint32_t>(targetPc));
+            if (it == pcToIdx.end()) return hit;
+            ip = it->second;
+            continue;
+        }
+        if (op >= 0xAC && op <= 0xB0) { // *return
+            const SimVal rv = pop();
+            if (rv.kind == SimVal::Kind::Field && rv.fieldRef.valid) {
+                hit.ok = true;
+                hit.fieldRef = rv.fieldRef;
+                hit.cipherRef = rv.cipherRef;
+                hit.hasCipher = rv.hasCipher;
+            }
+            return hit;
+        }
+        if (op == 0xB1 || op == 0xBF) { // return / athrow
+            return hit;
+        }
+        if (op == 0xB5 || op == 0xB3) { // putfield / putstatic
+            (void)pop();
+            if (op == 0xB5) (void)pop();
+            ++ip;
+            continue;
+        }
+        // Unhandled opcode: bail conservatively
+        return hit;
+    }
+    return hit;
 }
 
 } // namespace szd

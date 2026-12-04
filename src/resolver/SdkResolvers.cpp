@@ -56,6 +56,8 @@ struct FieldChainResult {
     std::string holderClass;
     std::string holderFieldName;
     std::uint32_t holderFieldOffset = 0;
+    std::string cipherDesc;
+    std::vector<FieldChainResult> variants;
 };
 
 [[nodiscard]] bool IsReturnDescCompatible(
@@ -108,20 +110,24 @@ struct FieldChainResult {
         return res;
     }
 
-    // Collect distinct field reads and single-hop delegate calls (including invokeinterface 0xB9)
-    std::vector<const DecodedInsn*> reads;
-    std::vector<const DecodedInsn*> calls;
-    for (const auto& ins : mb->insns) {
-        if ((ins.stdOp == 0xB2 || ins.stdOp == 0xB4) && ins.memberRef.valid) reads.push_back(&ins);
-        else if ((ins.stdOp == 0xB6 || ins.stdOp == 0xB8 || ins.stdOp == 0xB7 || ins.stdOp == 0xB9) && ins.memberRef.valid) calls.push_back(&ins);
+    // Collect distinct field reads and calls (including invokeinterface 0xB9) with instruction indices
+    std::vector<std::size_t> readIdxs;
+    std::vector<std::size_t> callIdxs;
+    for (std::size_t i = 0; i < mb->insns.size(); ++i) {
+        const auto& ins = mb->insns[i];
+        if ((ins.stdOp == 0xB2 || ins.stdOp == 0xB4) && ins.memberRef.valid) readIdxs.push_back(i);
+        else if ((ins.stdOp == 0xB6 || ins.stdOp == 0xB8 || ins.stdOp == 0xB7 || ins.stdOp == 0xB9) && ins.memberRef.valid) callIdxs.push_back(i);
     }
 
-    if (reads.size() == 1 && calls.empty()) {
-        const auto& r = reads[0]->memberRef;
+    const std::string selfName = idx.Jvm().ReadKlassName(klassVa);
+
+    if (readIdxs.size() == 1 && callIdxs.empty()) {
+        const auto& ins = mb->insns[readIdxs[0]];
+        const auto& r = ins.memberRef;
         if (const auto* f = LookupFieldInHierarchy(idx, klassVa, r.owner, r.name, r.descriptor)) {
             if (!IsReturnDescCompatible(idx, wantRet, f->descriptor)) return res;
             res.ok = true;
-            res.isStatic = (reads[0]->stdOp == 0xB2) || f->IsStatic();
+            res.isStatic = (ins.stdOp == 0xB2) || f->IsStatic();
             res.ownerClass = f->ownerName.empty() ? r.owner : f->ownerName;
             res.fieldName = f->name;
             res.fieldDesc = f->descriptor;
@@ -130,10 +136,30 @@ struct FieldChainResult {
         }
     }
 
+    // Direct field read transformed by self scalar cipher helper (e.g. aload_0; getfield rawD; invokevirtual self.xor(D)D)
+    if (readIdxs.size() == 1 && callIdxs.size() == 1) {
+        const auto& r = mb->insns[readIdxs[0]].memberRef;
+        const auto& c = mb->insns[callIdxs[0]].memberRef;
+        if (c.owner == selfName && c.descriptor == "(" + wantRet + ")" + wantRet) {
+            if (const auto* f = LookupFieldInHierarchy(idx, klassVa, r.owner, r.name, r.descriptor)) {
+                if (IsReturnDescCompatible(idx, wantRet, f->descriptor)) {
+                    res.ok = true;
+                    res.isStatic = (mb->insns[readIdxs[0]].stdOp == 0xB2) || f->IsStatic();
+                    res.ownerClass = f->ownerName.empty() ? r.owner : f->ownerName;
+                    res.fieldName = f->name;
+                    res.fieldDesc = f->descriptor;
+                    res.offset = f->offset;
+                    res.cipherDesc = c.owner + "." + c.name + c.descriptor;
+                    return res;
+                }
+            }
+        }
+    }
+
     // Two consecutive field reads (e.g. aload_0; getfield holder; getfield inner)
-    if (reads.size() == 2 && calls.empty()) {
-        const auto& r0 = reads[0]->memberRef;
-        const auto& r1 = reads[1]->memberRef;
+    if (readIdxs.size() == 2 && callIdxs.empty()) {
+        const auto& r0 = mb->insns[readIdxs[0]].memberRef;
+        const auto& r1 = mb->insns[readIdxs[1]].memberRef;
         const auto* hf = LookupFieldInHierarchy(idx, klassVa, r0.owner, r0.name, r0.descriptor);
         const auto* hCls = idx.PrimaryClass(DescriptorInternalName(r0.descriptor));
         const auto* inf = (hCls != nullptr) ? LookupFieldInHierarchy(idx, hCls->klassVa, r1.owner, r1.name, r1.descriptor) : nullptr;
@@ -152,23 +178,76 @@ struct FieldChainResult {
         }
     }
 
-    // Holder delegate call: getfield/getstatic holder -> invokevirtual/invokestatic/invokeinterface inner()
-    if (reads.size() == 1 && calls.size() == 1) {
-        const auto& r0 = reads[0]->memberRef;
-        const auto& c0 = calls[0]->memberRef;
+    // Holder delegate call: getfield/getstatic holder -> (optional c0,c1) invoke* holderMethod -> optional self scalar cipher
+    if (readIdxs.size() == 1 && (callIdxs.size() == 1 || (callIdxs.size() == 2 &&
+        mb->insns[callIdxs[1]].memberRef.owner == selfName &&
+        mb->insns[callIdxs[1]].memberRef.descriptor == "(" + wantRet + ")" + wantRet))) {
+        const auto& r0 = mb->insns[readIdxs[0]].memberRef;
+        const std::size_t callPos = callIdxs[0];
+        const auto& c0 = mb->insns[callPos].memberRef;
         const auto* hf = LookupFieldInHierarchy(idx, klassVa, r0.owner, r0.name, r0.descriptor);
         const auto* hCls = idx.PrimaryClass(c0.owner);
         if (hf != nullptr && hCls != nullptr) {
-            auto sub = ResolveFieldReturnedByMethod(idx, hCls->klassVa, c0.name, c0.descriptor, depth + 1);
-            if (sub.ok && !sub.viaHolder && IsReturnDescCompatible(idx, wantRet, sub.fieldDesc)) {
-                res = sub;
-                res.viaHolder = true;
-                res.holderClass = DescriptorInternalName(hf->descriptor);
-                if (res.holderClass.empty()) res.holderClass = r0.owner;
-                res.holderFieldName = hf->name;
-                res.holderFieldOffset = hf->offset;
-                res.isStatic = hf->IsStatic();
-                return res;
+            std::string hFieldCls = DescriptorInternalName(hf->descriptor);
+            if (hFieldCls.empty()) hFieldCls = r0.owner;
+
+            // Check polymorphic (II)R dispatch with two trailing constant int arguments
+            if (c0.descriptor.rfind("(II)", 0) == 0 && callPos >= 2) {
+                std::vector<std::int32_t> ints;
+                for (std::size_t back = callPos; back > 0 && ints.size() < 2; --back) {
+                    const auto& di = mb->insns[back - 1];
+                    if (di.isNumericConst && (di.stdOp <= 0x13)) {
+                        ints.push_back(di.intVal);
+                    } else {
+                        break;
+                    }
+                }
+                if (ints.size() == 2) {
+                    const std::int32_t arg1 = ints[1];
+                    const std::int32_t arg2 = ints[0];
+                    std::vector<FieldChainResult> cands;
+                    for (std::uintptr_t implVa : idx.ClassesReferencingClass(hCls->internalName)) {
+                        if (implVa == hCls->klassVa) continue;
+                        const auto hit = idx.TraceHolderDispatchField(implVa, c0.name, c0.descriptor, arg1, arg2);
+                        if (!hit.ok) continue;
+                        const auto* inf = LookupFieldInHierarchy(idx, implVa, hit.fieldRef.owner, hit.fieldRef.name, hit.fieldRef.descriptor);
+                        if (inf == nullptr || !IsReturnDescCompatible(idx, wantRet, inf->descriptor)) continue;
+                        const std::string implName = idx.Jvm().ReadKlassName(implVa);
+                        FieldChainResult fc{};
+                        fc.ok = true;
+                        fc.viaHolder = true;
+                        fc.isStatic = hf->IsStatic();
+                        fc.ownerClass = implName;
+                        fc.fieldName = inf->name;
+                        fc.fieldDesc = inf->descriptor;
+                        fc.offset = inf->offset;
+                        fc.holderClass = implName.empty() ? hFieldCls : implName;
+                        fc.holderFieldName = hf->name;
+                        fc.holderFieldOffset = hf->offset;
+                        if (hit.hasCipher) {
+                            fc.cipherDesc = hit.cipherRef.owner + "." + hit.cipherRef.name + hit.cipherRef.descriptor;
+                        }
+                        cands.push_back(std::move(fc));
+                    }
+                    if (!cands.empty()) {
+                        res = cands.front();
+                        res.variants = std::move(cands);
+                        return res;
+                    }
+                }
+            }
+
+            if (callIdxs.size() == 1) {
+                auto sub = ResolveFieldReturnedByMethod(idx, hCls->klassVa, c0.name, c0.descriptor, depth + 1);
+                if (sub.ok && !sub.viaHolder && IsReturnDescCompatible(idx, wantRet, sub.fieldDesc)) {
+                    res = sub;
+                    res.viaHolder = true;
+                    res.holderClass = hFieldCls;
+                    res.holderFieldName = hf->name;
+                    res.holderFieldOffset = hf->offset;
+                    res.isStatic = hf->IsStatic();
+                    return res;
+                }
             }
         }
     }
@@ -196,6 +275,21 @@ void RecordSdkFieldChain(
         ent.holderFieldOffset = fc.holderFieldOffset;
         ent.innerFieldName = fc.fieldName;
         ent.innerFieldOffset = fc.offset;
+        for (const auto& v : fc.variants) {
+            const std::string sym = v.holderClass + "." + v.fieldName;
+            const bool exists = std::any_of(ent.variants.begin(), ent.variants.end(), [&](const VariantCandidate& ex) {
+                return ex.symbolName == sym && ex.offset == v.offset;
+            });
+            if (!exists) {
+                std::string ev = "holder +" + [&]() {
+                    char buf[24];
+                    std::snprintf(buf, sizeof(buf), "0x%X", v.holderFieldOffset);
+                    return std::string(buf);
+                }();
+                if (!v.cipherDesc.empty()) ev += " cipher=" + v.cipherDesc;
+                ent.variants.push_back(VariantCandidate{ sym, 0, v.offset, confidence, source, std::move(ev) });
+            }
+        }
     }
 }
 
@@ -1532,7 +1626,34 @@ void ResolveEntityBoneAndInterpolationStatic(StaticIndex& idx, StalzoneResolvedM
     }
 
     for (std::uintptr_t kva : idx.ClassesWithStringContaining("{DynamicAnimationContext for ")) {
-        map.PutSdkClass("DynamicAnimationContext", idx.Jvm().ReadKlassName(kva), kva, 97, "static", "DynamicAnimationContext toString");
+        const std::string dynName = idx.Jvm().ReadKlassName(kva);
+        map.PutSdkClass("DynamicAnimationContext", dynName, kva, 97, "static", "DynamicAnimationContext toString");
+        if (map.sdkClasses.count("AnimationContext") && map.sdkClasses.count("Skeleton")) {
+            const std::uintptr_t actxVa = map.sdkClasses["AnimationContext"].klassVa;
+            const std::string skelDesc = "()L" + map.sdkClasses["Skeleton"].className + ";";
+            const auto* dynCp = idx.Jvm().ReadConstantPoolData(kva);
+            if (actxVa != 0 && dynCp != nullptr) {
+                std::unordered_set<std::string> dynRefs;
+                for (const auto& [_, cn] : dynCp->classes) dynRefs.insert(cn);
+                for (const auto& af : idx.FieldsOf(actxVa)) {
+                    if (af.IsStatic() || af.descriptor.front() != 'L') continue;
+                    const std::string fCls = DescriptorInternalName(af.descriptor);
+                    if (!dynRefs.count(fCls)) continue;
+                    if (const auto* pc = idx.PrimaryClass(fCls)) {
+                        for (const auto& pm : idx.MethodsOf(pc->klassVa)) {
+                            if (!pm.method.IsStatic() && pm.method.descriptor == skelDesc) {
+                                map.PutSdkClass("AnimationPoseSource", fCls, pc->klassVa, 94, "static", "AnimationContext field interface with ()Skeleton");
+                                map.PutSdkField("AnimationContext.poseSource", "AnimationContext", map.sdkClasses["AnimationContext"].className,
+                                                af.name, af.descriptor, af.offset, false, 94, "static", "AnimationPoseSource field on AnimationContext");
+                                map.PutSdkMethod("AnimationPoseSource.getSkeleton", "AnimationPoseSource", fCls, pm.method.name, pm.method.descriptor,
+                                                 pm.method.flags, pm.method.methodVa, pm.method.nmethodVa, pm.method.codeSpan, 94, "static", "()Skeleton");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         break;
     }
 
@@ -1621,13 +1742,49 @@ void ResolveEntityBoneAndInterpolationStatic(StaticIndex& idx, StalzoneResolvedM
                         coordCalls.push_back(ins.memberRef);
                     }
                 }
-                if (dsub >= 3 && dmul >= 3 && dadd >= 3 && coordCalls.size() >= 6) {
+                if (dsub >= 3 && dmul >= 3 && dadd >= 3 && coordCalls.size() >= 3) {
                     map.PutSdkMethod("Entity.getInterpolatedPosition", "Entity", map.entityName, mb.method.name, mb.method.descriptor,
                                      mb.method.flags, mb.method.methodVa, mb.method.nmethodVa, mb.method.codeSpan, 97, "static",
                                      "double-precision lerp returning Vector3d/Vector3dc");
                     if (retCls != v3d) {
                         if (const auto* vic = idx.PrimaryClass(retCls)) {
                             map.PutSdkClass("Vector3dc", retCls, vic->klassVa, 94, "static", "Vector3d interface returned by Entity.getInterpolatedPosition");
+                        }
+                    }
+                    // Extract current coordinate getters from interp when toString didn't populate rawX/Y/Z
+                    if (coordCalls.size() == 3) {
+                        const char* curGetNames[3] = { "Entity.getX", "Entity.getY", "Entity.getZ" };
+                        const char* curRawNames[3] = { "Entity.rawX", "Entity.rawY", "Entity.rawZ" };
+                        for (int axis = 0; axis < 3; ++axis) {
+                            const auto& cg = coordCalls[static_cast<std::size_t>(axis)];
+                            const auto* gm = idx.FindMethod(map.entityKlass, cg.name, cg.descriptor);
+                            if (!map.sdkMethods.count(curGetNames[axis])) {
+                                map.PutSdkMethod(curGetNames[axis], "Entity", map.entityName, cg.name, cg.descriptor,
+                                                 gm ? gm->method.flags : 0, gm ? gm->method.methodVa : 0,
+                                                 gm ? gm->method.nmethodVa : 0, gm ? gm->method.codeSpan : 0,
+                                                 93, "static", "coordinate getter from Entity.getInterpolatedPosition");
+                            }
+                            const auto fc = ResolveFieldReturnedByMethod(idx, map.entityKlass, cg.name, cg.descriptor);
+                            if (fc.ok) {
+                                RecordSdkFieldChain(map, curRawNames[axis], "Entity", map.entityName, fc, 95, "static", "raw coordinate via Entity getter/holder");
+                            }
+                        }
+                        // Prev coordinates stored as 3 direct D getfields in lerp
+                        std::vector<CpMemberRef> prevFieldReads;
+                        for (const auto& ins : mb.insns) {
+                            if (ins.stdOp == 0xB4 && ins.memberRef.descriptor == "D") {
+                                prevFieldReads.push_back(ins.memberRef);
+                            }
+                        }
+                        if (prevFieldReads.size() >= 3) {
+                            const char* prevRoles[3] = { "Entity.rawPrevX", "Entity.rawPrevY", "Entity.rawPrevZ" };
+                            for (int axis = 0; axis < 3; ++axis) {
+                                const auto& pr = prevFieldReads[static_cast<std::size_t>(axis)];
+                                if (const auto* jf = LookupFieldInHierarchy(idx, map.entityKlass, pr.owner, pr.name, "D")) {
+                                    map.PutSdkField(prevRoles[axis], "Entity", map.entityName, jf->name, "D", jf->offset, false,
+                                                    93, "static", "prev coordinate read inside Entity.getInterpolatedPosition");
+                                }
+                            }
                         }
                     }
                     // coordCalls pattern per axis: prev, cur, prev (or cur/prev pairs)
@@ -1641,17 +1798,9 @@ void ResolveEntityBoneAndInterpolationStatic(StaticIndex& idx, StalzoneResolvedM
                                              gm ? gm->method.flags : 0, gm ? gm->method.methodVa : 0,
                                              gm ? gm->method.nmethodVa : 0, gm ? gm->method.codeSpan : 0,
                                              95, "static", "prev coordinate getter from Entity.getInterpolatedPosition");
-                            // Trace raw prev field inside pg()D
-                            if (gm != nullptr) {
-                                for (const auto& gi : gm->insns) {
-                                    if (gi.stdOp == 0xB4 && gi.memberRef.descriptor == "D") {
-                                        if (const auto* jf = LookupFieldInHierarchy(idx, map.entityKlass, gi.memberRef.owner, gi.memberRef.name, "D")) {
-                                            map.PutSdkField(prevRoles[axis], "Entity", map.entityName, jf->name, "D", jf->offset, false,
-                                                            95, "static", "prev coordinate read inside getter");
-                                        }
-                                        break;
-                                    }
-                                }
+                            const auto fc = ResolveFieldReturnedByMethod(idx, map.entityKlass, pg.name, pg.descriptor);
+                            if (fc.ok) {
+                                RecordSdkFieldChain(map, prevRoles[axis], "Entity", map.entityName, fc, 95, "static", "prev coordinate inside getter");
                             }
                         }
                     }

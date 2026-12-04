@@ -1407,7 +1407,7 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
             for (const auto& hf : rt_.ReadDeclaredFields(hk)) {
                 if (!hf.IsStatic() && hf.descriptor == "D") ds.push_back(hf);
             }
-            if (ds.size() >= 2) {
+            if (!ds.empty()) {
                 holders.push_back(HolderInfo{ ef.offset, ef.name, hk, hc->internalName, std::move(ds) });
             }
         }
@@ -1463,21 +1463,45 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
                     }
                 }
                 if (!readsThisHolder) continue;
-                for (const auto& hf : hd.dFields) {
-                    for (std::size_t j = 0; j + 6 <= sizeof(jit); ++j) {
-                        if (jit[j] == 0xC4 && jit[j + 2] == 0x7B && jit[j + 3] == 0x10 &&
-                            (jit[j + 4] & 0xC0U) == 0x40U && jit[j + 5] == hf.offset) {
-                            viaHolder = true;
-                            matchedEntOff = hd.entityOff;
-                            matchedEntName = hd.entityName;
-                            matchedInnerOff = hf.offset;
-                            matchedInnerName = hf.name;
-                            matchedHolderKlass = hd.klassVa;
-                            matchedHolderClass = hd.className;
-                            break;
+                auto jitMatchesDoubleLoad = [&](std::uint32_t off) -> bool {
+                    auto modrmDispMatches = [&](std::size_t mIdx) -> bool {
+                        if (mIdx >= sizeof(jit)) return false;
+                        const std::uint8_t mod = jit[mIdx] & 0xC0U;
+                        if ((jit[mIdx] & 0x07U) == 0x04U) return false; // skip SIB for direct [reg+disp] check
+                        if (mod == 0x40U && mIdx + 1 < sizeof(jit)) {
+                            return jit[mIdx + 1] == off;
+                        }
+                        if (mod == 0x80U && mIdx + 4 < sizeof(jit)) {
+                            std::uint32_t d32 = 0;
+                            std::memcpy(&d32, jit + mIdx + 1, 4);
+                            return d32 == off;
+                        }
+                        return false;
+                    };
+                    for (std::size_t j = 0; j + 5 <= sizeof(jit); ++j) {
+                        // VEX 3-byte vmovsd: C4 <rxB> <pp=FB/..> 10 ModRM disp
+                        if (jit[j] == 0xC4 && j + 4 < sizeof(jit) && jit[j + 3] == 0x10 && modrmDispMatches(j + 4)) return true;
+                        // VEX 2-byte vmovsd: C5 <F3/FB/..> 10 ModRM disp
+                        if (jit[j] == 0xC5 && j + 3 < sizeof(jit) && jit[j + 2] == 0x10 && modrmDispMatches(j + 3)) return true;
+                        // SSE2 movsd: F2 [4x] 0F 10 ModRM disp
+                        if (jit[j] == 0xF2) {
+                            if (j + 3 < sizeof(jit) && jit[j + 1] == 0x0F && jit[j + 2] == 0x10 && modrmDispMatches(j + 3)) return true;
+                            if (j + 4 < sizeof(jit) && (jit[j + 1] & 0xF0U) == 0x40U && jit[j + 2] == 0x0F && jit[j + 3] == 0x10 && modrmDispMatches(j + 4)) return true;
                         }
                     }
-                    if (viaHolder) break;
+                    return false;
+                };
+                for (const auto& hf : hd.dFields) {
+                    if (jitMatchesDoubleLoad(hf.offset)) {
+                        viaHolder = true;
+                        matchedEntOff = hd.entityOff;
+                        matchedEntName = hd.entityName;
+                        matchedInnerOff = hf.offset;
+                        matchedInnerName = hf.name;
+                        matchedHolderKlass = hd.klassVa;
+                        matchedHolderClass = hd.className;
+                        break;
+                    }
                 }
                 if (viaHolder) break;
             }
@@ -1485,7 +1509,8 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
                 for (const auto& ef : outMap.entityFields) {
                     if (ef.IsStatic() || ef.descriptor != "D") continue;
                     for (std::size_t j = 0; j + 5 <= sizeof(jit); ++j) {
-                        if (jit[j] == 0xC5 && jit[j + 2] == 0x10 && jit[j + 3] == 0x42 && jit[j + 4] == ef.offset) {
+                        if ((jit[j] == 0xC5 && jit[j + 2] == 0x10 && jit[j + 3] == 0x42 && jit[j + 4] == ef.offset) ||
+                            (jit[j] == 0xC4 && j + 6 <= sizeof(jit) && jit[j + 3] == 0x10 && (jit[j + 4] & 0xC7U) == 0x42U && jit[j + 5] == ef.offset)) {
                             matchedEntOff = ef.offset;
                             matchedEntName = ef.name;
                             break;

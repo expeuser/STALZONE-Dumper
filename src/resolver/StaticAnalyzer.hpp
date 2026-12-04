@@ -32,6 +32,8 @@ struct DecodedInsn {
     CpMemberRef memberRef;
     std::string typeName;
     std::string stringVal;
+    std::int32_t switchDefaultPc = -1;
+    std::vector<std::pair<std::int32_t, std::int32_t>> switchCases;
 };
 
 // Pure arithmetic operation inside a decoded coordinate / field codec pipeline.
@@ -143,6 +145,20 @@ public:
         std::uintptr_t klassVa,
         std::string_view name,
         std::string_view desc
+    );
+
+    struct HolderDispatchHit {
+        bool ok = false;
+        CpMemberRef fieldRef;
+        CpMemberRef cipherRef;
+        bool hasCipher = false;
+    };
+    [[nodiscard]] HolderDispatchHit TraceHolderDispatchField(
+        std::uintptr_t implKlassVa,
+        std::string_view methodName,
+        std::string_view methodDesc,
+        std::int32_t c0,
+        std::int32_t c1
     );
 
     [[nodiscard]] std::size_t IndexedClassCount() const noexcept { return indexedKlasses_.size(); }
