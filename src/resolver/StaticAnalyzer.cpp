@@ -4,6 +4,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <map>
 #include <utility>
 
 namespace szd {
@@ -982,11 +983,17 @@ StaticIndex::HolderDispatchHit StaticIndex::TraceHolderDispatchField(
     if (mb == nullptr || mb->insns.empty()) return hit;
 
     const auto& insns = mb->insns;
-    std::unordered_map<std::uint32_t, std::size_t> pcToIdx;
-    pcToIdx.reserve(insns.size());
+    std::map<std::uint32_t, std::size_t> pcToIdx;
     for (std::size_t i = 0; i < insns.size(); ++i) {
         pcToIdx.try_emplace(insns[i].pc, i);
     }
+    auto resolveTargetIdx = [&](std::uint32_t targetPc, std::size_t& outIdx) -> bool {
+        // Obfuscator NOP instructions are stripped from decoded insns; fall forward via lower_bound.
+        const auto it = pcToIdx.lower_bound(targetPc);
+        if (it == pcToIdx.end()) return false;
+        outIdx = it->second;
+        return true;
+    };
 
     struct SimVal {
         enum class Kind { Unknown, This, Int, Field } kind = Kind::Unknown;
@@ -1195,9 +1202,7 @@ StaticIndex::HolderDispatchHit StaticIndex::TraceHolderDispatchField(
         }
         if (op == 0xA7 || op == 0xC8) { // goto / goto_w
             const std::uint32_t targetPc = static_cast<std::uint32_t>(static_cast<std::int32_t>(ins.pc) + ins.intVal);
-            const auto it = pcToIdx.find(targetPc);
-            if (it == pcToIdx.end()) return hit;
-            ip = it->second;
+            if (!resolveTargetIdx(targetPc, ip)) return hit;
             continue;
         }
         if (op >= 0x99 && op <= 0x9E) { // unary int branches
@@ -1215,9 +1220,7 @@ StaticIndex::HolderDispatchHit StaticIndex::TraceHolderDispatchField(
             }
             if (take) {
                 const std::uint32_t targetPc = static_cast<std::uint32_t>(static_cast<std::int32_t>(ins.pc) + ins.intVal);
-                const auto it = pcToIdx.find(targetPc);
-                if (it == pcToIdx.end()) return hit;
-                ip = it->second;
+                if (!resolveTargetIdx(targetPc, ip)) return hit;
             } else {
                 ++ip;
             }
@@ -1239,9 +1242,7 @@ StaticIndex::HolderDispatchHit StaticIndex::TraceHolderDispatchField(
             }
             if (take) {
                 const std::uint32_t targetPc = static_cast<std::uint32_t>(static_cast<std::int32_t>(ins.pc) + ins.intVal);
-                const auto it = pcToIdx.find(targetPc);
-                if (it == pcToIdx.end()) return hit;
-                ip = it->second;
+                if (!resolveTargetIdx(targetPc, ip)) return hit;
             } else {
                 ++ip;
             }
@@ -1255,9 +1256,7 @@ StaticIndex::HolderDispatchHit StaticIndex::TraceHolderDispatchField(
                 if (ck == key.iv) { targetPc = cpc; break; }
             }
             if (targetPc < 0) return hit;
-            const auto it = pcToIdx.find(static_cast<std::uint32_t>(targetPc));
-            if (it == pcToIdx.end()) return hit;
-            ip = it->second;
+            if (!resolveTargetIdx(static_cast<std::uint32_t>(targetPc), ip)) return hit;
             continue;
         }
         if (op >= 0xAC && op <= 0xB0) { // *return

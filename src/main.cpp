@@ -40,6 +40,8 @@ struct CliOptions {
     std::string classFilter;
     bool listClasses = false;
     std::string inspectClass;
+    std::string disasmClass;
+    std::string disasmMethod;
     std::vector<std::uintptr_t> inspectObjs;
     std::string grepNeedle;
     bool dumpStrings = false;
@@ -78,6 +80,7 @@ void PrintHelp(const char* argv0) {
         "Modes & inspection:\n"
         "  --classes [substr]    List all loaded classes across ClassLoaders (optional case-insensitive filter)\n"
         "  --class <name>        Dump SuperChain, CP strings, declared fields, and decoded methods\n"
+        "  --disasm <cls> [m]    Disassemble decoded bytecode instructions for class / method\n"
         "  --obj <hex[,hex..]>   Inspect live heap object(s): class chain, fields, sub-objects, arrays\n"
         "  --grep <substr>       Search all loaded classes CP UTF-8 strings for substring\n"
         "  --strings [path]      Dump full decrypted strings.dat table (default: sz_strings.txt)\n"
@@ -153,6 +156,15 @@ bool ParseArgs(int argc, char** argv, CliOptions& opts, std::string& outErr) {
                 return false;
             }
             opts.inspectClass = NormalizeClassName(argv[++i]);
+        } else if (arg == "--disasm") {
+            if (i + 1 >= argc) {
+                outErr = "--disasm requires a class name";
+                return false;
+            }
+            opts.disasmClass = NormalizeClassName(argv[++i]);
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                opts.disasmMethod = argv[++i];
+            }
         } else if (arg == "--obj") {
             if (i + 1 >= argc) {
                 outErr = "--obj requires hex address(es)";
@@ -551,6 +563,42 @@ int main(int argc, char** argv) {
         }
         for (const auto* cls : allMatches) {
             PrintClassInspection(rt, *cls);
+        }
+        return 0;
+    }
+
+    if (!opts.disasmClass.empty()) {
+        const auto* cls = rt.FindClass(opts.disasmClass);
+        if (!cls) {
+            std::fprintf(stderr, "[disasm] not found: %s\n", opts.disasmClass.c_str());
+            return 6;
+        }
+        szd::BytecodeDecoder decoder;
+        if (!decoder.Calibrate(rt)) {
+            std::fprintf(stderr, "[disasm] decoder calibrate failed\n");
+            return 6;
+        }
+        const auto* cpData = rt.ReadConstantPoolData(cls->klassVa);
+        for (const auto& m : rt.ReadDeclaredMethods(cls->klassVa, true)) {
+            if (!opts.disasmMethod.empty() && m.name != opts.disasmMethod) continue;
+            std::printf("\n[method] %s.%s%s (span=%u nmethod=0x%llX)\n",
+                        cls->internalName.c_str(), m.name.c_str(), m.descriptor.c_str(),
+                        m.codeSpan, static_cast<unsigned long long>(m.nmethodVa));
+            for (const auto& ins : decoder.Decode(m, cpData)) {
+                std::printf("  pc=%-3u raw=0x%02X std=0x%02X num=%d int=%d flt=%.4g",
+                            ins.pc, ins.rawOp, ins.stdOp, ins.isNumericConst ? 1 : 0, ins.intVal, ins.floatVal);
+                if (ins.memberRef.valid) {
+                    std::printf(" ref=%s.%s%s", ins.memberRef.owner.c_str(), ins.memberRef.name.c_str(), ins.memberRef.descriptor.c_str());
+                }
+                if (!ins.stringVal.empty()) std::printf(" str=\"%s\"", ins.stringVal.c_str());
+                if (ins.switchDefaultPc >= 0 || !ins.switchCases.empty()) {
+                    std::printf(" sw_def=%d cases(%zu):", ins.switchDefaultPc, ins.switchCases.size());
+                    for (std::size_t ci = 0; ci < ins.switchCases.size() && ci < 20; ++ci) {
+                        std::printf(" [%d->%d]", ins.switchCases[ci].first, ins.switchCases[ci].second);
+                    }
+                }
+                std::printf("\n");
+            }
         }
         return 0;
     }

@@ -122,11 +122,23 @@ struct WorldContainerDetail {
     std::size_t liveCount = 0;
 };
 
+struct RotChannelInfo {
+    bool viaHolder = false;
+    std::uint32_t holderFieldOffset = 0;
+    std::uint32_t innerFieldOffset = 0;
+    bool hasCipher = false;
+    std::uintptr_t getterCompiledEntry = 0;
+};
+
 struct LivingTelemetryInfo {
     ResolvedFieldRef yawField;
     ResolvedFieldRef prevYawField;
     ResolvedFieldRef pitchField;
     ResolvedFieldRef prevPitchField;
+    RotChannelInfo yawChan;
+    RotChannelInfo prevYawChan;
+    RotChannelInfo pitchChan;
+    RotChannelInfo prevPitchChan;
     ResolvedFieldRef healthDataField;
     std::uintptr_t dataEntryKlass = 0;
     std::string dataEntryClassName;

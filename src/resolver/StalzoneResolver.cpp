@@ -1336,10 +1336,65 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
         outMap.staticMatrices.push_back(std::move(mc));
     }
 
-    // 6. Populate detailed World container breakdown
-    if (outMap.worldObj != 0) {
+    // 6. Populate detailed World container breakdown (shared with post-static World fallback)
+    auto populateWorldContainers = [&](std::uintptr_t wObj, std::uintptr_t wKlass) {
+        if (wObj == 0 || wKlass == 0) return;
+        const std::uintptr_t playerRoot = (outMap.entityPlayerKlass != 0)
+            ? outMap.entityPlayerKlass
+            : ((outMap.livingEntityKlass != 0) ? outMap.livingEntityKlass : outMap.entityKlass);
+        if (outMap.worldListFields.empty()) {
+            std::vector<ResolvedFieldRef> allLists;
+            std::vector<ResolvedFieldRef> entityLists;
+            std::vector<ResolvedFieldRef> playerLists;
+            for (std::uintptr_t wk : rt_.SuperChain(wKlass)) {
+                const auto* wkc = rt_.FindClassByKlassVa(wk);
+                if (wkc == nullptr || IsJdkLibraryClass(wkc->internalName)) continue;
+                for (const auto& wf : rt_.ReadDeclaredFields(wk)) {
+                    if (wf.IsStatic() || wf.descriptor.empty() || wf.descriptor.front() != 'L') continue;
+                    const bool isStdCol = (wf.descriptor == "Ljava/util/List;" ||
+                                           wf.descriptor == "Ljava/util/Collection;" ||
+                                           wf.descriptor == "Ljava/util/Set;");
+                    bool isCustomCol = false;
+                    if (!isStdCol && wf.descriptor.size() > 2) {
+                        const std::string tName = wf.descriptor.substr(1, wf.descriptor.size() - 2);
+                        if (const auto* fCls = rt_.FindClass(tName); fCls != nullptr && !IsJdkLibraryClass(fCls->internalName)) {
+                            for (const auto& cf : rt_.ReadDeclaredFields(fCls->klassVa)) {
+                                if (!cf.IsStatic() && cf.descriptor == "[Ljava/lang/Object;") {
+                                    isCustomCol = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!isStdCol && !isCustomCol) continue;
+                    allLists.push_back(ResolvedFieldRef{ wf.name, wf.descriptor, wf.offset, false, 0 });
+                    const auto listObj = rt_.ReadOopField(wObj, wf.offset);
+                    if (!listObj.has_value() || *listObj == 0) continue;
+                    const auto elems = rt_.ReadListObjects(*listObj, 256);
+                    bool hasEntity = false;
+                    bool hasPlayer = false;
+                    for (std::uintptr_t e : elems) {
+                        const std::uintptr_t ek = rt_.ReadObjectKlass(e);
+                        if (ek == 0) continue;
+                        if (outMap.entityKlass != 0 && rt_.IsSubclassOf(ek, outMap.entityKlass)) hasEntity = true;
+                        if (playerRoot != 0 && rt_.IsSubclassOf(ek, playerRoot)) hasPlayer = true;
+                    }
+                    if (hasPlayer) {
+                        playerLists.push_back(ResolvedFieldRef{ wf.name, wf.descriptor, wf.offset, false, *listObj });
+                    }
+                    if (hasEntity) {
+                        entityLists.push_back(ResolvedFieldRef{ wf.name, wf.descriptor, wf.offset, false, *listObj });
+                    }
+                }
+            }
+            if (!playerLists.empty()) outMap.worldListFields = std::move(playerLists);
+            else if (!entityLists.empty()) outMap.worldListFields = std::move(entityLists);
+            else outMap.worldListFields = std::move(allLists);
+        }
+
+        outMap.worldContainerDetails.clear();
         for (const auto& wf : outMap.worldListFields) {
-            const auto colVaOpt = rt_.ReadOopField(outMap.worldObj, wf.offset);
+            const auto colVaOpt = rt_.ReadOopField(wObj, wf.offset);
             if (!colVaOpt.has_value() || *colVaOpt == 0) continue;
             const std::uintptr_t ck = rt_.ReadObjectKlass(*colVaOpt);
             const auto* cc = (ck != 0) ? rt_.FindClassByKlassVa(ck) : nullptr;
@@ -1369,6 +1424,9 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
             wcd.liveCount = rt_.ReadListObjects(*colVaOpt, 4096).size();
             outMap.worldContainerDetails.push_back(std::move(wcd));
         }
+    };
+    if (outMap.worldObj != 0) {
+        populateWorldContainers(outMap.worldObj, rt_.ReadObjectKlass(outMap.worldObj));
     }
 
     // Gather live entities for coordinate & telemetry validation (LocalPlayer first)
@@ -1866,6 +1924,38 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
         SdkResolvers::RunAll(rt_, sidx, outMap, verbose);
     }
 
+    // 10. Post-static runtime bridge: resolve live World / container breakdown when held behind randomized holder chains
+    if (outMap.worldObj == 0 && outMap.mcInstanceObj != 0) {
+        if (const auto wit = outMap.sdkFields.find("Minecraft.world"); wit != outMap.sdkFields.end()) {
+            const auto& wf = wit->second;
+            std::optional<std::uintptr_t> wOpt;
+            if (!wf.viaHolder && wf.offset != 0) {
+                wOpt = rt_.ReadOopField(outMap.mcInstanceObj, wf.offset);
+            } else if (wf.viaHolder && wf.holderFieldOffset != 0 && wf.innerFieldOffset != 0) {
+                if (const auto hOpt = rt_.ReadOopField(outMap.mcInstanceObj, wf.holderFieldOffset); hOpt.has_value() && *hOpt != 0) {
+                    wOpt = rt_.ReadOopField(*hOpt, wf.innerFieldOffset);
+                }
+            }
+            if (wOpt.has_value() && *wOpt != 0) {
+                const std::uintptr_t wk = rt_.ReadObjectKlass(*wOpt);
+                const auto* wCls = (wk != 0) ? rt_.FindClassByKlassVa(wk) : nullptr;
+                if (wCls != nullptr && !IsJdkLibraryClass(wCls->internalName)) {
+                    outMap.worldObj = *wOpt;
+                    outMap.worldClientKlass = wk;
+                    outMap.worldClientName = wCls->internalName;
+                    if (!wf.viaHolder && outMap.mcWorldField.offset == 0) {
+                        outMap.mcWorldField = ResolvedFieldRef{ wf.name, wf.descriptor, wf.offset, false, *wOpt };
+                    } else if (wf.viaHolder && outMap.mcWorldField.offset == 0) {
+                        outMap.mcWorldField = ResolvedFieldRef{ wf.holderFieldName + "." + wf.innerFieldName, wf.descriptor, wf.innerFieldOffset, false, *wOpt };
+                    }
+                }
+            }
+        }
+    }
+    if (outMap.worldObj != 0 && outMap.worldContainerDetails.empty()) {
+        populateWorldContainers(outMap.worldObj, rt_.ReadObjectKlass(outMap.worldObj));
+    }
+
     return outMap.minecraftKlass != 0 || outMap.entityKlass != 0 ||
            outMap.matrix4fKlass != 0 || !outMap.sdkClasses.empty();
 }
@@ -1991,13 +2081,40 @@ bool StalzoneResolver::ReadEntityRotation(
     float& outYaw,
     float& outPitch
 ) const {
-    if (entityObjVa == 0 || map.telemetry.yawField.offset == 0 || map.telemetry.pitchField.offset == 0) return false;
-    const auto y = rt_.ReadFloatField(entityObjVa, map.telemetry.yawField.offset);
-    const auto p = rt_.ReadFloatField(entityObjVa, map.telemetry.pitchField.offset);
-    if (!y.has_value() || !p.has_value() || !std::isfinite(*y) || !std::isfinite(*p)) return false;
-    outYaw = *y;
-    outPitch = *p;
-    return true;
+    if (entityObjVa == 0) return false;
+    auto readChannel = [&](const ResolvedFieldRef& ref, const RotChannelInfo& ch, float& outVal) -> bool {
+        if (!ch.viaHolder && !ch.hasCipher && ref.offset != 0) {
+            const auto v = rt_.ReadFloatField(entityObjVa, ref.offset);
+            if (v.has_value() && std::isfinite(*v)) {
+                outVal = *v;
+                return true;
+            }
+        }
+        if (ch.viaHolder && !ch.hasCipher && ch.holderFieldOffset != 0 && ch.innerFieldOffset != 0) {
+            if (const auto hOpt = rt_.ReadOopField(entityObjVa, ch.holderFieldOffset); hOpt.has_value() && *hOpt != 0) {
+                const auto v = rt_.ReadFloatField(*hOpt, ch.innerFieldOffset);
+                if (v.has_value() && std::isfinite(*v)) {
+                    outVal = *v;
+                    return true;
+                }
+            }
+        }
+        if (ch.getterCompiledEntry != 0) {
+            std::uint64_t rax = 0, xmm0 = 0;
+            if (rt_.Emu().EmulateJitMethod(ch.getterCompiledEntry, entityObjVa, 0, 0, 0, 0, rax, xmm0, nullptr, 3000)) {
+                const std::uint32_t bits = static_cast<std::uint32_t>(xmm0 & 0xFFFFFFFFULL);
+                float f = 0.0f;
+                std::memcpy(&f, &bits, sizeof(float));
+                if (std::isfinite(f)) {
+                    outVal = f;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    return readChannel(map.telemetry.yawField, map.telemetry.yawChan, outYaw) &&
+           readChannel(map.telemetry.pitchField, map.telemetry.pitchChan, outPitch);
 }
 
 void StalzoneResolver::PrintSummary(const StalzoneResolvedMap& map) const {
@@ -2037,10 +2154,17 @@ void StalzoneResolver::PrintSummary(const StalzoneResolvedMap& map) const {
             std::printf("    Live Pos      : X=%.3f  Y=%.3f  Z=%.3f\n", lx, ly, lz);
         }
         if (ReadEntityRotation(map.localPlayerObj, map, lyaw, lpitch)) {
-            std::printf("    Live Rot/HP   : Yaw=%.3f (+0x%X)  Pitch=%.3f (+0x%X)  HP=%.1f\n",
-                lyaw, map.telemetry.yawField.offset,
-                lpitch, map.telemetry.pitchField.offset,
-                lhp.value_or(0.0f));
+            if (map.telemetry.yawChan.viaHolder || map.telemetry.pitchChan.viaHolder) {
+                std::printf("    Live Rot/HP   : Yaw=%.3f (+0x%X->+0x%X)  Pitch=%.3f (+0x%X->+0x%X)  HP=%.1f\n",
+                    lyaw, map.telemetry.yawChan.holderFieldOffset, map.telemetry.yawField.offset,
+                    lpitch, map.telemetry.pitchChan.holderFieldOffset, map.telemetry.pitchField.offset,
+                    lhp.value_or(0.0f));
+            } else {
+                std::printf("    Live Rot/HP   : Yaw=%.3f (+0x%X)  Pitch=%.3f (+0x%X)  HP=%.1f\n",
+                    lyaw, map.telemetry.yawField.offset,
+                    lpitch, map.telemetry.pitchField.offset,
+                    lhp.value_or(0.0f));
+            }
         } else if (lhp.has_value()) {
             std::printf("    Live HP       : %.1f (+0x%X)\n", *lhp, map.telemetry.healthDataField.offset);
         }
@@ -2061,9 +2185,20 @@ void StalzoneResolver::PrintSummary(const StalzoneResolvedMap& map) const {
         map.livingBaseName.empty() ? "<not found>" : map.livingBaseName.c_str(),
         static_cast<unsigned long long>(map.livingBaseKlass));
     if (map.telemetry.yawField.offset != 0 && map.telemetry.pitchField.offset != 0) {
-        std::printf("    Rotation      : yaw=+0x%X (%s, prev=+0x%X)  pitch=+0x%X (%s, prev=+0x%X)\n",
-            map.telemetry.yawField.offset, map.telemetry.yawField.name.c_str(), map.telemetry.prevYawField.offset,
-            map.telemetry.pitchField.offset, map.telemetry.pitchField.name.c_str(), map.telemetry.prevPitchField.offset);
+        auto fmtChan = [](const ResolvedFieldRef& f, const RotChannelInfo& ch) {
+            char buf[96]{};
+            if (ch.viaHolder) {
+                std::snprintf(buf, sizeof(buf), "+0x%X->+0x%X (%s%s)",
+                    ch.holderFieldOffset, ch.innerFieldOffset, f.name.c_str(),
+                    ch.hasCipher ? ", cipher" : "");
+            } else {
+                std::snprintf(buf, sizeof(buf), "+0x%X (%s)", f.offset, f.name.c_str());
+            }
+            return std::string(buf);
+        };
+        std::printf("    Rotation      : yaw=%s (prev=+0x%X)  pitch=%s (prev=+0x%X)\n",
+            fmtChan(map.telemetry.yawField, map.telemetry.yawChan).c_str(), map.telemetry.prevYawField.offset,
+            fmtChan(map.telemetry.pitchField, map.telemetry.pitchChan).c_str(), map.telemetry.prevPitchField.offset);
     }
     std::printf("  Entity          : %s (Klass=0x%llX, fields=%zu)\n",
         map.entityName.empty() ? "<not found>" : map.entityName.c_str(),

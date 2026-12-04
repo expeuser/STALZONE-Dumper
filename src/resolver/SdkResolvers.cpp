@@ -1077,7 +1077,8 @@ void ResolveCameraRotationStatic(StaticIndex& idx, StalzoneResolvedMap& map) {
             const auto pCalls = gettersBetween(0, rotIdx[0]);
             const auto yCalls = gettersBetween(rotIdx[0] + 1, rotIdx[1]);
             if (pCalls.size() == 3 && pCalls[0].name == pCalls[2].name && yCalls.size() == 2) {
-                auto regRot = [&](const char* keyMethod, const char* keyField, const CpMemberRef& ref, ResolvedFieldRef& fallback) {
+                auto regRot = [&](const char* keyMethod, const char* keyField, const CpMemberRef& ref,
+                                  ResolvedFieldRef& fallback, RotChannelInfo& chan) {
                     std::uintptr_t declVa = 0;
                     std::string declName;
                     for (std::uintptr_t cva : idx.Jvm().SuperChain(a0->klassVa)) {
@@ -1094,16 +1095,26 @@ void ResolveCameraRotationStatic(StaticIndex& idx, StalzoneResolvedMap& map) {
                     map.PutSdkMethod(keyMethod, "LivingBase", declName, ref.name, ref.descriptor,
                                      gm ? gm->method.flags : 0, gm ? gm->method.methodVa : 0, gm ? gm->method.nmethodVa : 0,
                                      gm ? gm->method.codeSpan : 0, 96, "static", "camera rotation getter");
+                    if (gm != nullptr && gm->method.IsCompiled() && gm->method.fromCompiledEntry != 0) {
+                        chan.getterCompiledEntry = gm->method.fromCompiledEntry;
+                    }
                     const auto fc = ResolveFieldReturnedByMethod(idx, declVa, ref.name, ref.descriptor);
                     RecordSdkFieldChain(map, keyField, "LivingBase", declName, fc, 96, "static", "returned by LivingBase getter");
-                    if (fc.ok && !fc.viaHolder && fallback.offset == 0) {
-                        fallback = ResolvedFieldRef{ fc.fieldName, "F", fc.offset, false, 0 };
+                    if (fc.ok) {
+                        chan.viaHolder = fc.viaHolder;
+                        chan.holderFieldOffset = fc.holderFieldOffset;
+                        chan.innerFieldOffset = fc.offset;
+                        chan.hasCipher = !fc.cipherDesc.empty();
+                        if (fallback.offset == 0) {
+                            const std::string symName = fc.viaHolder ? (fc.holderFieldName + "." + fc.fieldName) : fc.fieldName;
+                            fallback = ResolvedFieldRef{ symName, "F", fc.offset, false, 0 };
+                        }
                     }
                 };
-                regRot("LivingBase.getPitch",     "LivingBase.pitch",     pCalls[1], map.telemetry.pitchField);
-                regRot("LivingBase.getPrevPitch", "LivingBase.prevPitch", pCalls[0], map.telemetry.prevPitchField);
-                regRot("LivingBase.getYaw",       "LivingBase.yaw",       yCalls[1], map.telemetry.yawField);
-                regRot("LivingBase.getPrevYaw",   "LivingBase.prevYaw",   yCalls[0], map.telemetry.prevYawField);
+                regRot("LivingBase.getPitch",     "LivingBase.pitch",     pCalls[1], map.telemetry.pitchField,     map.telemetry.pitchChan);
+                regRot("LivingBase.getPrevPitch", "LivingBase.prevPitch", pCalls[0], map.telemetry.prevPitchField, map.telemetry.prevPitchChan);
+                regRot("LivingBase.getYaw",       "LivingBase.yaw",       yCalls[1], map.telemetry.yawField,       map.telemetry.yawChan);
+                regRot("LivingBase.getPrevYaw",   "LivingBase.prevYaw",   yCalls[0], map.telemetry.prevYawField,   map.telemetry.prevYawChan);
                 return;
             }
         }
