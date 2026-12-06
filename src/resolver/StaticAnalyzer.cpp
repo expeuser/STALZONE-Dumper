@@ -1,4 +1,5 @@
 #include "resolver/StaticAnalyzer.hpp"
+#include "resolver/StalzoneResolver.hpp"
 
 #include <algorithm>
 #include <array>
@@ -868,6 +869,262 @@ bool BytecodeDecoder::ExtractFloatCipherSteps(
     return !outSteps.empty();
 }
 
+bool EvalCodecProgram(
+    const CodecProgram& prog,
+    std::uint64_t rawBits,
+    std::int32_t keyVal,
+    std::uint64_t& outBits
+) noexcept {
+    if (!prog.valid || prog.insns.empty()) return false;
+    const bool narrow = (prog.type == 'I' || prog.type == 'F');
+    auto widen = [](std::uint32_t u) noexcept -> std::uint64_t {
+        return static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(u)));
+    };
+    auto low32 = [](std::uint64_t s) noexcept -> std::uint32_t {
+        return static_cast<std::uint32_t>(s);
+    };
+    std::array<std::uint64_t, 64> st{};
+    int sp = 0;
+    for (const auto& ins : prog.insns) {
+        if (sp >= 64 && (ins.op == CodecOp::Value || ins.op == CodecOp::Key ||
+                         ins.op == CodecOp::IConst || ins.op == CodecOp::LConst)) {
+            return false;
+        }
+        switch (ins.op) {
+        case CodecOp::Value:  st[sp++] = narrow ? widen(low32(rawBits)) : rawBits; break;
+        case CodecOp::Key:    st[sp++] = widen(static_cast<std::uint32_t>(keyVal)); break;
+        case CodecOp::IConst:
+        case CodecOp::LConst: st[sp++] = static_cast<std::uint64_t>(ins.operand); break;
+        case CodecOp::INeg:   if (sp < 1) return false; st[sp - 1] = widen(0U - low32(st[sp - 1])); break;
+        case CodecOp::LNeg:   if (sp < 1) return false; st[sp - 1] = 0ULL - st[sp - 1]; break;
+        case CodecOp::I2L:    if (sp < 1) return false; break;
+        case CodecOp::L2I:    if (sp < 1) return false; st[sp - 1] = widen(low32(st[sp - 1])); break;
+        case CodecOp::I2B:    if (sp < 1) return false; st[sp - 1] = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int8_t>(st[sp - 1] & 0xFFU))); break;
+        case CodecOp::I2C:    if (sp < 1) return false; st[sp - 1] = st[sp - 1] & 0xFFFFULL; break;
+        case CodecOp::I2S:    if (sp < 1) return false; st[sp - 1] = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int16_t>(st[sp - 1] & 0xFFFFU))); break;
+        default: {
+            if (sp < 2) return false;
+            const std::uint64_t b = st[--sp];
+            const std::uint64_t a = st[sp - 1];
+            const std::uint32_t ia = low32(a);
+            const std::uint32_t ib = low32(b);
+            switch (ins.op) {
+            case CodecOp::IAdd:  st[sp - 1] = widen(ia + ib); break;
+            case CodecOp::ISub:  st[sp - 1] = widen(ia - ib); break;
+            case CodecOp::IMul:  st[sp - 1] = widen(ia * ib); break;
+            case CodecOp::IAnd:  st[sp - 1] = widen(ia & ib); break;
+            case CodecOp::IOr:   st[sp - 1] = widen(ia | ib); break;
+            case CodecOp::IXor:  st[sp - 1] = widen(ia ^ ib); break;
+            case CodecOp::IShl:  st[sp - 1] = widen(ia << (ib & 31U)); break;
+            case CodecOp::IShr:  st[sp - 1] = widen(static_cast<std::uint32_t>(static_cast<std::int32_t>(ia) >> (ib & 31U))); break;
+            case CodecOp::IUShr: st[sp - 1] = widen(ia >> (ib & 31U)); break;
+            case CodecOp::LAdd:  st[sp - 1] = a + b; break;
+            case CodecOp::LSub:  st[sp - 1] = a - b; break;
+            case CodecOp::LMul:  st[sp - 1] = a * b; break;
+            case CodecOp::LAnd:  st[sp - 1] = a & b; break;
+            case CodecOp::LOr:   st[sp - 1] = a | b; break;
+            case CodecOp::LXor:  st[sp - 1] = a ^ b; break;
+            case CodecOp::LShl:  st[sp - 1] = a << (ib & 63U); break;
+            case CodecOp::LShr:  st[sp - 1] = static_cast<std::uint64_t>(static_cast<std::int64_t>(a) >> (ib & 63U)); break;
+            case CodecOp::LUShr: st[sp - 1] = a >> (ib & 63U); break;
+            default: return false;
+            }
+            break;
+        }
+        }
+    }
+    if (sp != 1) return false;
+    outBits = narrow ? static_cast<std::uint64_t>(low32(st[0])) : st[0];
+    return true;
+}
+
+bool BytecodeDecoder::CompileCodecProgram(
+    const std::vector<DecodedInsn>& insns,
+    char valueType,
+    std::int32_t keyArg,
+    bool isStaticMethod,
+    CodecProgram& outProg,
+    std::size_t startIdx,
+    std::size_t endIdx
+) {
+    outProg = CodecProgram{};
+    if (insns.empty() || startIdx >= insns.size()) return false;
+    const std::size_t limit = (std::min)(endIdx, insns.size());
+    const bool wide = (valueType == 'J' || valueType == 'D');
+
+    using Frag = std::vector<CodecInsn>;
+    constexpr std::size_t kMaxProg = 4096;
+    auto isWideFrag = [&](const Frag& f) -> bool {
+        if (f.empty()) return false;
+        switch (f.back().op) {
+        case CodecOp::Value: return wide;
+        case CodecOp::LConst:
+        case CodecOp::LAdd:
+        case CodecOp::LSub:
+        case CodecOp::LMul:
+        case CodecOp::LAnd:
+        case CodecOp::LOr:
+        case CodecOp::LXor:
+        case CodecOp::LShl:
+        case CodecOp::LShr:
+        case CodecOp::LUShr:
+        case CodecOp::LNeg:
+        case CodecOp::I2L:
+            return true;
+        default:
+            return false;
+        }
+    };
+
+    std::unordered_map<std::int32_t, Frag> locals;
+    const std::int32_t valSlot = isStaticMethod ? 0 : 1;
+    const std::int32_t keySlot = valSlot + (wide ? 2 : 1);
+    locals[valSlot] = Frag{ CodecInsn{ CodecOp::Value, 0 } };
+    locals[keySlot] = Frag{ CodecInsn{ CodecOp::Key, 0 } };
+
+    std::vector<Frag> stack;
+    if (startIdx > 0) {
+        stack.push_back(Frag{ CodecInsn{ CodecOp::Value, 0 } });
+    }
+
+    auto binOp = [&](CodecOp op) -> bool {
+        if (stack.size() < 2) return false;
+        Frag b = std::move(stack.back()); stack.pop_back();
+        Frag a = std::move(stack.back()); stack.pop_back();
+        if (a.size() + b.size() + 1 > kMaxProg) return false;
+        a.insert(a.end(), b.begin(), b.end());
+        a.push_back(CodecInsn{ op, 0 });
+        stack.push_back(std::move(a));
+        return true;
+    };
+    auto unOp = [&](CodecOp op) -> bool {
+        if (stack.empty()) return false;
+        if (stack.back().size() + 1 > kMaxProg) return false;
+        stack.back().push_back(CodecInsn{ op, 0 });
+        return true;
+    };
+
+    for (std::size_t i = startIdx; i < limit; ++i) {
+        const auto& ins = insns[i];
+        const std::uint8_t op = ins.stdOp;
+        if (op == 0x00) continue;
+
+        if ((op >= 0x02 && op <= 0x08) || op == 0x10 || op == 0x11 ||
+            ((op == 0x12 || op == 0x13) && ins.stringVal.empty() && ins.typeName.empty() &&
+             (ins.intVal != 0 || ins.floatVal == 0.0f) && ins.isNumericConst) ||
+            ((op == 0x12 || op == 0x13) && ins.stringVal.empty() && ins.typeName.empty() && !ins.isNumericConst && ins.intVal != 0)) {
+            stack.push_back(Frag{ CodecInsn{ CodecOp::IConst, static_cast<std::int64_t>(ins.intVal) } });
+            continue;
+        }
+        if (op == 0x09 || op == 0x0A || (op == 0x14 && ins.isNumericConst && (ins.longVal != 0 || ins.doubleVal == 0.0))) {
+            stack.push_back(Frag{ CodecInsn{ CodecOp::LConst, ins.longVal } });
+            continue;
+        }
+        if (ins.isLocalLoad) {
+            const auto it = locals.find(ins.intVal);
+            if (it == locals.end()) return false;
+            stack.push_back(it->second);
+            continue;
+        }
+        if (ins.isLocalStore) {
+            if (stack.empty()) return false;
+            locals[ins.intVal] = std::move(stack.back());
+            stack.pop_back();
+            continue;
+        }
+        if (op == 0x57) { // pop
+            if (stack.empty()) return false;
+            stack.pop_back();
+            continue;
+        }
+        if (op == 0x58) { // pop2
+            if (stack.empty()) return false;
+            const bool w = isWideFrag(stack.back());
+            stack.pop_back();
+            if (!w) {
+                if (stack.empty()) return false;
+                stack.pop_back();
+            }
+            continue;
+        }
+        if (op == 0x59) { // dup
+            if (stack.empty()) return false;
+            stack.push_back(stack.back());
+            continue;
+        }
+        if (op == 0x5C) { // dup2
+            if (stack.empty()) return false;
+            if (isWideFrag(stack.back())) {
+                stack.push_back(stack.back());
+            } else {
+                if (stack.size() < 2) return false;
+                Frag a = stack[stack.size() - 2];
+                Frag b = stack[stack.size() - 1];
+                stack.push_back(std::move(a));
+                stack.push_back(std::move(b));
+            }
+            continue;
+        }
+        if (op == 0x5F) { // swap
+            if (stack.size() < 2) return false;
+            std::swap(stack[stack.size() - 1], stack[stack.size() - 2]);
+            continue;
+        }
+        if (op == 0xB8 && ins.memberRef.valid &&
+            ((ins.memberRef.owner == "java/lang/Double" &&
+              (ins.memberRef.name == "doubleToRawLongBits" || ins.memberRef.name == "longBitsToDouble")) ||
+             (ins.memberRef.owner == "java/lang/Float" &&
+              (ins.memberRef.name == "floatToRawIntBits" || ins.memberRef.name == "intBitsToFloat")))) {
+            continue;
+        }
+        if (op >= 0xAC && op <= 0xAF && endIdx == SIZE_MAX) {
+            if (stack.size() != 1) return false;
+            outProg.valid = true;
+            outProg.type = valueType;
+            outProg.keyArg = keyArg;
+            outProg.insns = std::move(stack[0]);
+            return true;
+        }
+        bool ok = false;
+        switch (op) {
+        case 0x60: ok = binOp(CodecOp::IAdd); break;
+        case 0x64: ok = binOp(CodecOp::ISub); break;
+        case 0x68: ok = binOp(CodecOp::IMul); break;
+        case 0x7E: ok = binOp(CodecOp::IAnd); break;
+        case 0x80: ok = binOp(CodecOp::IOr); break;
+        case 0x82: ok = binOp(CodecOp::IXor); break;
+        case 0x78: ok = binOp(CodecOp::IShl); break;
+        case 0x7A: ok = binOp(CodecOp::IShr); break;
+        case 0x7C: ok = binOp(CodecOp::IUShr); break;
+        case 0x74: ok = unOp(CodecOp::INeg); break;
+        case 0x61: ok = binOp(CodecOp::LAdd); break;
+        case 0x65: ok = binOp(CodecOp::LSub); break;
+        case 0x69: ok = binOp(CodecOp::LMul); break;
+        case 0x7F: ok = binOp(CodecOp::LAnd); break;
+        case 0x81: ok = binOp(CodecOp::LOr); break;
+        case 0x83: ok = binOp(CodecOp::LXor); break;
+        case 0x79: ok = binOp(CodecOp::LShl); break;
+        case 0x7B: ok = binOp(CodecOp::LShr); break;
+        case 0x7D: ok = binOp(CodecOp::LUShr); break;
+        case 0x75: ok = unOp(CodecOp::LNeg); break;
+        case 0x85: ok = unOp(CodecOp::I2L); break;
+        case 0x88: ok = unOp(CodecOp::L2I); break;
+        case 0x91: ok = unOp(CodecOp::I2B); break;
+        case 0x92: ok = unOp(CodecOp::I2C); break;
+        case 0x93: ok = unOp(CodecOp::I2S); break;
+        default: return false;
+        }
+        if (!ok) return false;
+    }
+
+    if (stack.size() != 1) return false;
+    outProg.valid = true;
+    outProg.type = valueType;
+    outProg.keyArg = keyArg;
+    outProg.insns = std::move(stack[0]);
+    return true;
+}
+
 StaticIndex::StaticIndex(JvmRuntime& jvm, BytecodeDecoder& decoder) noexcept
     : jvm_(jvm), decoder_(decoder) {}
 
@@ -1137,6 +1394,10 @@ StaticIndex::HolderDispatchHit StaticIndex::TraceHolderDispatchField(
         CpMemberRef fieldRef;
         CpMemberRef cipherRef;
         bool hasCipher = false;
+        CpMemberRef cipherHolderFieldRef;
+        bool hasCipherHolderField = false;
+        std::int32_t cipherCallKey = 0;
+        bool hasCipherCallKey = false;
     };
 
     std::array<SimVal, 64> locals{};
@@ -1320,15 +1581,29 @@ StaticIndex::HolderDispatchHit StaticIndex::TraceHolderDispatchField(
             std::vector<SimVal> args;
             args.reserve(static_cast<std::size_t>(nArgs));
             for (int a = 0; a < nArgs; ++a) args.push_back(pop());
-            if (op != 0xB8) (void)pop(); // receiver
+            SimVal recv{};
+            if (op != 0xB8) recv = pop(); // receiver
             if (!isVoid) {
                 SimVal ret{};
+                const bool isBitCast = ins.memberRef.valid &&
+                    ((ins.memberRef.owner == "java/lang/Float" &&
+                      (ins.memberRef.name == "floatToRawIntBits" || ins.memberRef.name == "intBitsToFloat")) ||
+                     (ins.memberRef.owner == "java/lang/Double" &&
+                      (ins.memberRef.name == "doubleToRawLongBits" || ins.memberRef.name == "longBitsToDouble")));
                 for (const auto& av : args) {
                     if (av.kind == SimVal::Kind::Field) {
                         ret = av;
-                        if (ins.memberRef.valid && !ret.hasCipher) {
+                        if (ins.memberRef.valid && !isBitCast && !ret.hasCipher) {
                             ret.cipherRef = ins.memberRef;
                             ret.hasCipher = true;
+                            if (recv.kind == SimVal::Kind::Field && recv.fieldRef.valid) {
+                                ret.cipherHolderFieldRef = recv.fieldRef;
+                                ret.hasCipherHolderField = true;
+                            }
+                            if (!args.empty() && args.front().kind == SimVal::Kind::Int) {
+                                ret.cipherCallKey = args.front().iv;
+                                ret.hasCipherCallKey = true;
+                            }
                         }
                         break;
                     }
@@ -1406,8 +1681,12 @@ StaticIndex::HolderDispatchHit StaticIndex::TraceHolderDispatchField(
                 hit.fieldRef = rv.fieldRef;
                 hit.cipherRef = rv.cipherRef;
                 hit.hasCipher = rv.hasCipher;
+                hit.cipherHolderFieldRef = rv.cipherHolderFieldRef;
+                hit.hasCipherHolderField = rv.hasCipherHolderField;
                 hit.switchKey = takenSwitchKey;
                 hit.hasSwitchKey = hasTakenSwitch;
+                hit.cipherCallKey = rv.cipherCallKey;
+                hit.hasCipherCallKey = rv.hasCipherCallKey;
             }
             return hit;
         }

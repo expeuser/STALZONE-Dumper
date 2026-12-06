@@ -118,6 +118,7 @@ bool SdkExporter::WriteFullJsonReport(
     if (!out) return false;
 
     out << "{\n";
+    out << "  \"client_edition\": \"" << JsonEscape(map.clientEdition) << "\",\n";
     out << "  \"jvm_layout\": {\n";
     out << "    \"jvm_sha256\": \"" << JsonEscape(L.jvmSha256) << "\",\n";
     out << "    \"version\": " << L.version << ",\n";
@@ -288,6 +289,7 @@ bool SdkExporter::WriteFullTextReport(
     std::snprintf(line, sizeof(line), "PID           : %u\n", pid);
     out << line;
     out << "Process       : " << processPath << "\n";
+    out << "Client Edition: " << map.clientEdition << "\n";
     out << "jvm.dll SHA256: " << L.jvmSha256 << "\n";
     std::snprintf(line, sizeof(line), "Total Classes : %zu (Non-System/Dynamic: %zu)\n",
                   rt.Classes().size(), map.dynamicClasses.size());
@@ -334,6 +336,39 @@ bool SdkExporter::WriteFullTextReport(
         out << line;
     }
 
+    if (!map.worldContainerDetails.empty()) {
+        out << "\n[WORLD CONTAINERS (" << map.worldContainerDetails.size() << ")]\n";
+        for (const auto& wcd : map.worldContainerDetails) {
+            std::snprintf(line, sizeof(line), "  [%-8s] World.%-12s (+0x%X) -> %-24s arr=+0x%X(len=%u) size=+0x%X(live=%zu) keys=+0x%X\n",
+                          wcd.role.c_str(), wcd.worldFieldName.c_str(), wcd.worldFieldOff,
+                          wcd.containerClass.c_str(), wcd.arrayFieldOff, wcd.arrayLength,
+                          wcd.sizeFieldOff, wcd.liveCount, wcd.keyArrayFieldOff);
+            out << line;
+        }
+    }
+    out << "\n[COORD CODECS & TELEMETRY]\n";
+    for (const auto* cc : { &map.coordX, &map.coordY, &map.coordZ, &map.coordPrevX, &map.coordPrevY, &map.coordPrevZ }) {
+        if (!cc->valid) continue;
+        std::snprintf(line, sizeof(line), "  %-10s : ent=+0x%X inner=+0x%X viaHolder=%s posKey=%s(+0x%X) vm=%s sample=%.3f\n",
+                      cc->axisName.c_str(), cc->entityFieldOff, cc->holderInnerOff,
+                      cc->viaHolder ? "true" : "false", cc->usesPositionKey ? "true" : "false",
+                      cc->positionKeyOff, cc->program.valid ? "yes" : "no", cc->sampleValue);
+        out << line;
+    }
+    {
+        auto emitRotLine = [&](const char* nm, const ResolvedFieldRef& rf, const RotChannelInfo& ch) {
+            std::snprintf(line, sizeof(line), "  %-10s : ent=+0x%X inner=+0x%X holder=%s cipher=%s verified=%s progInsns=%zu\n",
+                          nm, ch.viaHolder ? ch.holderFieldOffset : rf.offset,
+                          ch.viaHolder ? ch.innerFieldOffset : 0U,
+                          ch.viaHolder ? "true" : "false", ch.hasCipher ? "true" : "false",
+                          ch.floatCodecVerified ? "true" : "false", ch.floatProgram.insns.size());
+            out << line;
+        };
+        emitRotLine("Yaw", map.telemetry.yawField, map.telemetry.yawChan);
+        emitRotLine("PrevYaw", map.telemetry.prevYawField, map.telemetry.prevYawChan);
+        emitRotLine("Pitch", map.telemetry.pitchField, map.telemetry.pitchChan);
+        emitRotLine("PrevPitch", map.telemetry.prevPitchField, map.telemetry.prevPitchChan);
+    }
     if (!map.staticMatrices.empty()) {
         out << "\n[STATIC MATRICES (" << map.staticMatrices.size() << ")]\n";
         for (const auto& m : map.staticMatrices) {
@@ -372,9 +407,11 @@ bool SdkExporter::WriteCppSdkHeader(
         << "// Do not assume offsets remain valid across different builds without re-dumping.\n\n"
         << "#include <array>\n"
         << "#include <bit>\n"
+        << "#include <cstddef>\n"
         << "#include <cstdint>\n\n"
         << "namespace sz_sdk {\n\n"
-        << "inline constexpr std::uint32_t kUnsetOffset = 0xFFFFFFFFU;\n\n"
+        << "inline constexpr std::uint32_t kUnsetOffset = 0xFFFFFFFFU;\n"
+        << "inline constexpr const char* kClientEdition = \"" << JsonEscape(map.clientEdition) << "\";\n\n"
         << "namespace jvm {\n"
         << "inline constexpr std::uint32_t narrow_shift        = " << L.narrowShift << "U;\n"
         << "inline constexpr std::uint32_t klass_mirror        = 0x" << std::hex << L.klassMirror << "U;\n"
@@ -416,6 +453,110 @@ bool SdkExporter::WriteCppSdkHeader(
     }
     out << "} // namespace methods\n\n";
 
+    // Postfix Stack Codec VM for complex obfuscated T m(T, int) transforms
+    out << "namespace codec_vm {\n"
+        << "enum class CodecOp : std::uint8_t {\n"
+        << "    Value, Key, IConst, LConst,\n"
+        << "    IAdd, ISub, IMul, IAnd, IOr, IXor, IShl, IShr, IUShr, INeg,\n"
+        << "    LAdd, LSub, LMul, LAnd, LOr, LXor, LShl, LShr, LUShr, LNeg,\n"
+        << "    I2L, L2I, I2B, I2C, I2S\n"
+        << "};\n"
+        << "struct CodecInsn { CodecOp op; std::int64_t operand; };\n"
+        << "[[nodiscard]] inline std::uint64_t RunCodec(const CodecInsn* insns, std::size_t count, char type, std::uint64_t rawBits, std::int32_t keyVal) noexcept {\n"
+        << "    if (!insns || count == 0) return rawBits;\n"
+        << "    const bool narrow = (type == 'I' || type == 'F');\n"
+        << "    auto widen = [](std::uint32_t u) noexcept -> std::uint64_t { return static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(u))); };\n"
+        << "    auto low32 = [](std::uint64_t s) noexcept -> std::uint32_t { return static_cast<std::uint32_t>(s); };\n"
+        << "    std::uint64_t st[64]{};\n"
+        << "    int sp = 0;\n"
+        << "    for (std::size_t idx = 0; idx < count; ++idx) {\n"
+        << "        const auto& ins = insns[idx];\n"
+        << "        switch (ins.op) {\n"
+        << "        case CodecOp::Value:  st[sp++] = narrow ? widen(low32(rawBits)) : rawBits; break;\n"
+        << "        case CodecOp::Key:    st[sp++] = widen(static_cast<std::uint32_t>(keyVal)); break;\n"
+        << "        case CodecOp::IConst:\n"
+        << "        case CodecOp::LConst: st[sp++] = static_cast<std::uint64_t>(ins.operand); break;\n"
+        << "        case CodecOp::INeg:   st[sp - 1] = widen(0U - low32(st[sp - 1])); break;\n"
+        << "        case CodecOp::LNeg:   st[sp - 1] = 0ULL - st[sp - 1]; break;\n"
+        << "        case CodecOp::I2L:    break;\n"
+        << "        case CodecOp::L2I:    st[sp - 1] = widen(low32(st[sp - 1])); break;\n"
+        << "        case CodecOp::I2B:    st[sp - 1] = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int8_t>(st[sp - 1] & 0xFFU))); break;\n"
+        << "        case CodecOp::I2C:    st[sp - 1] = st[sp - 1] & 0xFFFFULL; break;\n"
+        << "        case CodecOp::I2S:    st[sp - 1] = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int16_t>(st[sp - 1] & 0xFFFFU))); break;\n"
+        << "        default: {\n"
+        << "            const std::uint64_t b = st[--sp];\n"
+        << "            const std::uint64_t a = st[sp - 1];\n"
+        << "            const std::uint32_t ia = low32(a), ib = low32(b);\n"
+        << "            switch (ins.op) {\n"
+        << "            case CodecOp::IAdd:  st[sp - 1] = widen(ia + ib); break;\n"
+        << "            case CodecOp::ISub:  st[sp - 1] = widen(ia - ib); break;\n"
+        << "            case CodecOp::IMul:  st[sp - 1] = widen(ia * ib); break;\n"
+        << "            case CodecOp::IAnd:  st[sp - 1] = widen(ia & ib); break;\n"
+        << "            case CodecOp::IOr:   st[sp - 1] = widen(ia | ib); break;\n"
+        << "            case CodecOp::IXor:  st[sp - 1] = widen(ia ^ ib); break;\n"
+        << "            case CodecOp::IShl:  st[sp - 1] = widen(ia << (ib & 31U)); break;\n"
+        << "            case CodecOp::IShr:  st[sp - 1] = widen(static_cast<std::uint32_t>(static_cast<std::int32_t>(ia) >> (ib & 31U))); break;\n"
+        << "            case CodecOp::IUShr: st[sp - 1] = widen(ia >> (ib & 31U)); break;\n"
+        << "            case CodecOp::LAdd:  st[sp - 1] = a + b; break;\n"
+        << "            case CodecOp::LSub:  st[sp - 1] = a - b; break;\n"
+        << "            case CodecOp::LMul:  st[sp - 1] = a * b; break;\n"
+        << "            case CodecOp::LAnd:  st[sp - 1] = a & b; break;\n"
+        << "            case CodecOp::LOr:   st[sp - 1] = a | b; break;\n"
+        << "            case CodecOp::LXor:  st[sp - 1] = a ^ b; break;\n"
+        << "            case CodecOp::LShl:  st[sp - 1] = a << (ib & 63U); break;\n"
+        << "            case CodecOp::LShr:  st[sp - 1] = static_cast<std::uint64_t>(static_cast<std::int64_t>(a) >> (ib & 63U)); break;\n"
+        << "            case CodecOp::LUShr: st[sp - 1] = a >> (ib & 63U); break;\n"
+        << "            default: break;\n"
+        << "            } break;\n"
+        << "        } }\n"
+        << "    }\n"
+        << "    return (sp == 1) ? (narrow ? static_cast<std::uint64_t>(low32(st[0])) : st[0]) : rawBits;\n"
+        << "}\n"
+        << "} // namespace codec_vm\n\n";
+
+    auto codecOpLit = [](CodecOp op) -> const char* {
+        switch (op) {
+        case CodecOp::Value:  return "codec_vm::CodecOp::Value";
+        case CodecOp::Key:    return "codec_vm::CodecOp::Key";
+        case CodecOp::IConst: return "codec_vm::CodecOp::IConst";
+        case CodecOp::LConst: return "codec_vm::CodecOp::LConst";
+        case CodecOp::IAdd:   return "codec_vm::CodecOp::IAdd";
+        case CodecOp::ISub:   return "codec_vm::CodecOp::ISub";
+        case CodecOp::IMul:   return "codec_vm::CodecOp::IMul";
+        case CodecOp::IAnd:   return "codec_vm::CodecOp::IAnd";
+        case CodecOp::IOr:    return "codec_vm::CodecOp::IOr";
+        case CodecOp::IXor:   return "codec_vm::CodecOp::IXor";
+        case CodecOp::IShl:   return "codec_vm::CodecOp::IShl";
+        case CodecOp::IShr:   return "codec_vm::CodecOp::IShr";
+        case CodecOp::IUShr:  return "codec_vm::CodecOp::IUShr";
+        case CodecOp::INeg:   return "codec_vm::CodecOp::INeg";
+        case CodecOp::LAdd:   return "codec_vm::CodecOp::LAdd";
+        case CodecOp::LSub:   return "codec_vm::CodecOp::LSub";
+        case CodecOp::LMul:   return "codec_vm::CodecOp::LMul";
+        case CodecOp::LAnd:   return "codec_vm::CodecOp::LAnd";
+        case CodecOp::LOr:    return "codec_vm::CodecOp::LOr";
+        case CodecOp::LXor:   return "codec_vm::CodecOp::LXor";
+        case CodecOp::LShl:   return "codec_vm::CodecOp::LShl";
+        case CodecOp::LShr:   return "codec_vm::CodecOp::LShr";
+        case CodecOp::LUShr:  return "codec_vm::CodecOp::LUShr";
+        case CodecOp::LNeg:   return "codec_vm::CodecOp::LNeg";
+        case CodecOp::I2L:    return "codec_vm::CodecOp::I2L";
+        case CodecOp::L2I:    return "codec_vm::CodecOp::L2I";
+        case CodecOp::I2B:    return "codec_vm::CodecOp::I2B";
+        case CodecOp::I2C:    return "codec_vm::CodecOp::I2C";
+        case CodecOp::I2S:    return "codec_vm::CodecOp::I2S";
+        }
+        return "codec_vm::CodecOp::Value";
+    };
+    auto emitProgArray = [&](const char* prefix, const CodecProgram& p) {
+        out << "inline constexpr std::array<codec_vm::CodecInsn, " << p.insns.size() << "> k" << prefix << "Prog = {{\n";
+        for (std::size_t idx = 0; idx < p.insns.size(); ++idx) {
+            out << "    { " << codecOpLit(p.insns[idx].op) << ", " << p.insns[idx].operand << "LL }"
+                << (idx + 1 < p.insns.size() ? "," : "") << "\n";
+        }
+        out << "}};\n";
+    };
+
     // Inline Coordinate Codec Helpers
     out << "namespace codecs {\n";
     out << "inline constexpr bool kHasPositionKey = " << ((map.positionKeyField.offset != 0) ? "true" : "false") << ";\n";
@@ -432,6 +573,9 @@ bool SdkExporter::WriteCppSdkHeader(
             out << "inline constexpr std::uint32_t k" << axName << "EntityOff = 0x" << std::hex << c.entityFieldOff << "U;\n"
                 << "inline constexpr std::uint32_t k" << axName << "InnerOff  = 0x" << c.holderInnerOff << "U;\n"
                 << "inline constexpr std::uint32_t k" << axName << "Salt      = 0x" << c.keySalt << "U;\n" << std::dec;
+            if (c.program.valid && !c.program.insns.empty()) {
+                emitProgArray(axName, c.program);
+            }
             out << "[[nodiscard]] inline double Decode" << axName << "(std::uint64_t rawBits, std::uint64_t positionKey = 0ULL) noexcept {\n";
             if (c.usesPositionKey) {
                 out << "    std::uint64_t v = rawBits ^ positionKey;\n";
@@ -439,23 +583,27 @@ bool SdkExporter::WriteCppSdkHeader(
                 out << "    (void)positionKey;\n"
                     << "    std::uint64_t v = rawBits;\n";
             }
-            for (const auto& op : c.decodeOps) {
-                switch (op.kind) {
-                case AluOp::Kind::AddImm:
-                    out << "    v += 0x" << std::hex << op.imm << "ULL;\n" << std::dec;
-                    break;
-                case AluOp::Kind::SubImm:
-                    out << "    v -= 0x" << std::hex << op.imm << "ULL;\n" << std::dec;
-                    break;
-                case AluOp::Kind::XorImm:
-                    out << "    v ^= 0x" << std::hex << op.imm << "ULL;\n" << std::dec;
-                    break;
-                case AluOp::Kind::RolImm:
-                    out << "    v = std::rotl(v, " << static_cast<unsigned>(op.imm & 63U) << ");\n";
-                    break;
-                case AluOp::Kind::RorImm:
-                    out << "    v = std::rotr(v, " << static_cast<unsigned>(op.imm & 63U) << ");\n";
-                    break;
+            if (c.program.valid && !c.program.insns.empty()) {
+                out << "    v = codec_vm::RunCodec(k" << axName << "Prog.data(), k" << axName << "Prog.size(), 'D', v, 0);\n";
+            } else {
+                for (const auto& op : c.decodeOps) {
+                    switch (op.kind) {
+                    case AluOp::Kind::AddImm:
+                        out << "    v += 0x" << std::hex << op.imm << "ULL;\n" << std::dec;
+                        break;
+                    case AluOp::Kind::SubImm:
+                        out << "    v -= 0x" << std::hex << op.imm << "ULL;\n" << std::dec;
+                        break;
+                    case AluOp::Kind::XorImm:
+                        out << "    v ^= 0x" << std::hex << op.imm << "ULL;\n" << std::dec;
+                        break;
+                    case AluOp::Kind::RolImm:
+                        out << "    v = std::rotl(v, " << static_cast<unsigned>(op.imm & 63U) << ");\n";
+                        break;
+                    case AluOp::Kind::RorImm:
+                        out << "    v = std::rotr(v, " << static_cast<unsigned>(op.imm & 63U) << ");\n";
+                        break;
+                    }
                 }
             }
             out << "    return std::bit_cast<double>(v);\n"
@@ -469,6 +617,8 @@ bool SdkExporter::WriteCppSdkHeader(
     emitAxis("PosX", map.coordX);
     emitAxis("PosY", map.coordY);
     emitAxis("PosZ", map.coordZ);
+    emitAxis("PosPrevX", map.coordPrevX);
+    emitAxis("PosPrevY", map.coordPrevY);
     emitAxis("PosPrevZ", map.coordPrevZ);
     out << "} // namespace codecs\n\n";
 
@@ -497,33 +647,43 @@ bool SdkExporter::WriteCppSdkHeader(
             << "inline constexpr std::uint32_t k" << rotName << "EntityOff = "
             << (entOff != 0 ? ("0x" + ToHexStr(entOff).substr(2) + "U") : "kUnsetOffset") << ";\n"
             << "inline constexpr std::uint32_t k" << rotName << "InnerOff  = "
-            << (innOff != 0 ? ("0x" + ToHexStr(innOff).substr(2) + "U") : "kUnsetOffset") << ";\n";
-        out << "[[nodiscard]] inline float Decode" << rotName << "(std::uint32_t rawBits) noexcept {\n"
-            << "    std::uint32_t v = rawBits;\n";
-        if (ch.hasCipher && ch.floatCodecVerified) {
-            for (const auto& op : ch.floatDecodeOps) {
-                const std::uint32_t imm = static_cast<std::uint32_t>(op.imm & 0xFFFFFFFFULL);
-                switch (op.kind) {
-                case AluOp::Kind::AddImm:
-                    out << "    v += 0x" << std::hex << imm << "U;\n" << std::dec;
-                    break;
-                case AluOp::Kind::SubImm:
-                    out << "    v -= 0x" << std::hex << imm << "U;\n" << std::dec;
-                    break;
-                case AluOp::Kind::XorImm:
-                    out << "    v ^= 0x" << std::hex << imm << "U;\n" << std::dec;
-                    break;
-                case AluOp::Kind::RolImm:
-                    out << "    v = std::rotl(v, " << static_cast<unsigned>(imm & 31U) << ");\n";
-                    break;
-                case AluOp::Kind::RorImm:
-                    out << "    v = std::rotr(v, " << static_cast<unsigned>(imm & 31U) << ");\n";
-                    break;
+            << (innOff != 0 ? ("0x" + ToHexStr(innOff).substr(2) + "U") : "kUnsetOffset") << ";\n"
+            << "inline constexpr std::int32_t k" << rotName << "KeyArg     = " << ch.cipherKeyArg << ";\n";
+        if (ch.hasCipher && ch.floatProgram.valid && !ch.floatProgram.insns.empty()) {
+            emitProgArray(rotName, ch.floatProgram);
+            out << "[[nodiscard]] inline float Decode" << rotName << "(std::uint32_t rawBits) noexcept {\n"
+                << "    const std::uint32_t v = static_cast<std::uint32_t>(codec_vm::RunCodec(k"
+                << rotName << "Prog.data(), k" << rotName << "Prog.size(), 'F', rawBits, k" << rotName << "KeyArg));\n"
+                << "    return std::bit_cast<float>(v);\n"
+                << "}\n";
+        } else {
+            out << "[[nodiscard]] inline float Decode" << rotName << "(std::uint32_t rawBits) noexcept {\n"
+                << "    std::uint32_t v = rawBits;\n";
+            if (ch.hasCipher && ch.floatCodecVerified) {
+                for (const auto& op : ch.floatDecodeOps) {
+                    const std::uint32_t imm = static_cast<std::uint32_t>(op.imm & 0xFFFFFFFFULL);
+                    switch (op.kind) {
+                    case AluOp::Kind::AddImm:
+                        out << "    v += 0x" << std::hex << imm << "U;\n" << std::dec;
+                        break;
+                    case AluOp::Kind::SubImm:
+                        out << "    v -= 0x" << std::hex << imm << "U;\n" << std::dec;
+                        break;
+                    case AluOp::Kind::XorImm:
+                        out << "    v ^= 0x" << std::hex << imm << "U;\n" << std::dec;
+                        break;
+                    case AluOp::Kind::RolImm:
+                        out << "    v = std::rotl(v, " << static_cast<unsigned>(imm & 31U) << ");\n";
+                        break;
+                    case AluOp::Kind::RorImm:
+                        out << "    v = std::rotr(v, " << static_cast<unsigned>(imm & 31U) << ");\n";
+                        break;
+                    }
                 }
             }
+            out << "    return std::bit_cast<float>(v);\n"
+                << "}\n";
         }
-        out << "    return std::bit_cast<float>(v);\n"
-            << "}\n";
     };
     emitRot("Yaw", map.telemetry.yawField, map.telemetry.yawChan);
     emitRot("PrevYaw", map.telemetry.prevYawField, map.telemetry.prevYawChan);
@@ -725,6 +885,31 @@ bool SdkExporter::RunLiveVerification(
           std::to_string(map.sdkClasses.size()) + " cls / " +
           std::to_string(map.sdkMethods.size()) + " mth / " +
           std::to_string(map.sdkFields.size()) + " fld");
+
+    {
+        CodecProgram vmSelf{};
+        vmSelf.valid = true;
+        vmSelf.type = 'I';
+        vmSelf.insns = {
+            CodecInsn{ CodecOp::Value, 0 },
+            CodecInsn{ CodecOp::Key, 0 },
+            CodecInsn{ CodecOp::IXor, 0 },
+            CodecInsn{ CodecOp::IConst, 5 },
+            CodecInsn{ CodecOp::IAdd, 0 }
+        };
+        std::uint64_t vmOut = 0;
+        const bool vmOk = EvalCodecProgram(vmSelf, 0x12345678ULL, 0x0F0F0F0F, vmOut) &&
+                          (vmOut == ((0x12345678ULL ^ 0x0F0F0F0FULL) + 5ULL));
+        int ciphered = 0, cipherOk = 0;
+        for (const auto* ch : { &map.telemetry.yawChan, &map.telemetry.prevYawChan, &map.telemetry.pitchChan, &map.telemetry.prevPitchChan }) {
+            if (ch->hasCipher) {
+                ++ciphered;
+                if (ch->floatCodecVerified || ch->getterCompiledEntry != 0) ++cipherOk;
+            }
+        }
+        check("CodecVM & Rot ciphers", vmOk && (cipherOk == ciphered),
+              "vm=" + std::string(vmOk ? "OK" : "FAIL") + " rot_ciphers=" + std::to_string(cipherOk) + "/" + std::to_string(ciphered));
+    }
 
     std::printf("----------------------------------------------------------------\n");
     std::printf("  [VERIFY SUMMARY] %d / %d checks PASSED\n", passed, total);

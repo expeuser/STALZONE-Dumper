@@ -343,6 +343,25 @@ struct AluPipelineCandidate {
     return true;
 }
 
+[[nodiscard]] bool DecodeFloatWithChannel(std::uint32_t rawBits, const RotChannelInfo& ch, float& outVal) noexcept {
+    if (ch.floatProgram.valid) {
+        std::uint64_t outBits = 0;
+        if (EvalCodecProgram(ch.floatProgram, rawBits, ch.cipherKeyArg, outBits)) {
+            const std::uint32_t u = static_cast<std::uint32_t>(outBits & 0xFFFFFFFFULL);
+            float f = 0.0f;
+            std::memcpy(&f, &u, sizeof(float));
+            if (std::isfinite(f)) {
+                outVal = f;
+                return true;
+            }
+        }
+    }
+    if (!ch.floatDecodeOps.empty()) {
+        return DecodeFloatBitsWithOps(rawBits, ch.floatDecodeOps, outVal);
+    }
+    return false;
+}
+
 // Reorders raw field list offsets according to colMajorOrder [m00, m01, ..., m33]
 [[nodiscard]] std::string ClassifyMatrixRole(const std::array<float, 16>& m) noexcept {
     const float diagSum = m[0] + m[5] + m[10] + m[15];
@@ -1444,6 +1463,13 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
         std::uint32_t knownPlayersOff = 0;
         if (const auto pit = outMap.sdkFields.find("World.players"); pit != outMap.sdkFields.end() && !pit->second.viaHolder) {
             knownPlayersOff = pit->second.offset;
+            bool present = false;
+            for (const auto& wf : outMap.worldListFields) {
+                if (wf.offset == knownPlayersOff) { present = true; break; }
+            }
+            if (!present && knownPlayersOff != 0) {
+                outMap.worldListFields.push_back(ResolvedFieldRef{ pit->second.name, pit->second.descriptor, knownPlayersOff, false, 0 });
+            }
         }
         for (const auto& wf : outMap.worldListFields) {
             const auto colVaOpt = rt_.ReadOopField(wObj, wf.offset);
@@ -2126,25 +2152,61 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
             }
         }
 
-        // Cross-check extracted 32-bit float rotation codecs against JITted getter output when compiled
+        // Cross-check extracted 32-bit float rotation codecs (CodecProgram VM + linear ALU) against live concrete holder codec + JIT
         auto verifyRotCodec = [&](RotChannelInfo& ch) {
-            if (!ch.viaHolder || ch.floatDecodeOps.empty() || ch.holderFieldOffset == 0 || ch.innerFieldOffset == 0) return;
+            if (!ch.viaHolder || ch.holderFieldOffset == 0 || ch.innerFieldOffset == 0) return;
             const auto hOpt = rt_.ReadOopField(outMap.localPlayerObj, ch.holderFieldOffset);
             if (!hOpt.has_value() || *hOpt == 0) return;
             const auto rawU32 = rt_.Proc().Read<std::uint32_t>(*hOpt + ch.innerFieldOffset, false);
             if (!rawU32.has_value()) return;
-            float decF = 0.0f;
-            if (!DecodeFloatBitsWithOps(*rawU32, ch.floatDecodeOps, decF)) return;
+
+            // If holder stores an interface codec field (`this.codec`), resolve its exact concrete class from the live heap oop
+            if (ch.hasCipher && !ch.floatProgram.valid && !ch.floatCandidatePrograms.empty() && ch.cipherFieldOffset != 0) {
+                if (const auto cOpt = rt_.ReadOopField(*hOpt, ch.cipherFieldOffset); cOpt.has_value() && *cOpt != 0) {
+                    const std::uintptr_t ck = rt_.ReadObjectKlass(*cOpt);
+                    const auto* cCls = (ck != 0) ? rt_.FindClassByKlassVa(ck) : nullptr;
+                    if (cCls != nullptr) {
+                        for (const auto& [candCls, prog] : ch.floatCandidatePrograms) {
+                            if (candCls == cCls->internalName) {
+                                ch.floatProgram = prog;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            std::optional<float> jitVal;
             if (ch.getterCompiledEntry != 0) {
                 std::uint64_t rax = 0, xmm0 = 0;
                 if (rt_.Emu().EmulateJitMethod(ch.getterCompiledEntry, outMap.localPlayerObj, 0, 0, 0, 0, rax, xmm0, nullptr, 3000)) {
                     const std::uint32_t jBits = static_cast<std::uint32_t>(xmm0 & 0xFFFFFFFFULL);
                     float jitF = 0.0f;
                     std::memcpy(&jitF, &jBits, sizeof(float));
-                    if (std::isfinite(jitF) && std::fabs(decF - jitF) < 1e-2f) {
-                        ch.floatCodecVerified = true;
+                    if (std::isfinite(jitF)) jitVal = jitF;
+                }
+            }
+
+            // If concrete class lookup was unavailable, match candidate CodecPrograms against JITted getter output
+            if (ch.hasCipher && !ch.floatProgram.valid && !ch.floatCandidatePrograms.empty() && jitVal.has_value()) {
+                for (const auto& [_, prog] : ch.floatCandidatePrograms) {
+                    std::uint64_t outBits = 0;
+                    if (EvalCodecProgram(prog, *rawU32, ch.cipherKeyArg, outBits)) {
+                        const std::uint32_t u = static_cast<std::uint32_t>(outBits & 0xFFFFFFFFULL);
+                        float cf = 0.0f;
+                        std::memcpy(&cf, &u, sizeof(float));
+                        if (std::isfinite(cf) && std::fabs(cf - *jitVal) < 1e-2f) {
+                            ch.floatProgram = prog;
+                            break;
+                        }
                     }
                 }
+            }
+
+            float decF = 0.0f;
+            if (!DecodeFloatWithChannel(*rawU32, ch, decF)) return;
+            if (jitVal.has_value()) {
+                if (std::fabs(decF - *jitVal) < 1e-2f) ch.floatCodecVerified = true;
             } else if (std::fabs(decF) <= 3600.0f) {
                 ch.floatCodecVerified = true;
             }
@@ -2203,7 +2265,7 @@ bool StalzoneResolver::DecodeAxisValue(
             if (DecodeBitsToWorldDouble(xmm0, codec.decodeOps, outVal)) return true;
         }
     }
-    if (codec.entityFieldOff != 0 && !codec.decodeOps.empty()) {
+    if (codec.entityFieldOff != 0 && (!codec.decodeOps.empty() || codec.program.valid)) {
         std::uintptr_t targetObj = entityObjVa;
         std::uint32_t targetOff = codec.entityFieldOff;
         if (codec.viaHolder) {
@@ -2219,7 +2281,20 @@ bool StalzoneResolver::DecodeAxisValue(
             const auto keyOpt = rt_.Proc().Read<std::uint64_t>(entityObjVa + codec.positionKeyOff, false);
             if (keyOpt.has_value()) rawBits ^= *keyOpt;
         }
-        return DecodeBitsToWorldDouble(rawBits, codec.decodeOps, outVal);
+        if (codec.program.valid) {
+            std::uint64_t outBits = 0;
+            if (EvalCodecProgram(codec.program, rawBits, 0, outBits)) {
+                double d = 0.0;
+                std::memcpy(&d, &outBits, sizeof(double));
+                if (std::isfinite(d) && std::fabs(d) < 1e9) {
+                    outVal = d;
+                    return true;
+                }
+            }
+        }
+        if (!codec.decodeOps.empty()) {
+            return DecodeBitsToWorldDouble(rawBits, codec.decodeOps, outVal);
+        }
     }
     return false;
 }
@@ -2325,10 +2400,10 @@ bool StalzoneResolver::ReadEntityRotation(
                         outVal = *v;
                         return true;
                     }
-                } else if (ch.floatCodecVerified && !ch.floatDecodeOps.empty()) {
+                } else if (ch.floatCodecVerified) {
                     const auto rawU32 = rt_.Proc().Read<std::uint32_t>(*hOpt + ch.innerFieldOffset, false);
                     float f = 0.0f;
-                    if (rawU32.has_value() && DecodeFloatBitsWithOps(*rawU32, ch.floatDecodeOps, f)) {
+                    if (rawU32.has_value() && DecodeFloatWithChannel(*rawU32, ch, f)) {
                         outVal = f;
                         return true;
                     }
@@ -2433,7 +2508,7 @@ void StalzoneResolver::PrintSummary(const StalzoneResolvedMap& map) const {
             if (ch.viaHolder) {
                 std::snprintf(buf, sizeof(buf), "+0x%X->+0x%X (%s%s)",
                     ch.holderFieldOffset, ch.innerFieldOffset, f.name.c_str(),
-                    ch.hasCipher ? ", cipher" : "");
+                    ch.hasCipher ? (ch.floatCodecVerified ? ", cipher/VM-OK" : ", cipher") : "");
             } else {
                 std::snprintf(buf, sizeof(buf), "+0x%X (%s)", f.offset, f.name.c_str());
             }
@@ -2446,7 +2521,7 @@ void StalzoneResolver::PrintSummary(const StalzoneResolvedMap& map) const {
     std::printf("  Entity          : %s (Klass=0x%llX, fields=%zu)\n",
         map.entityName.empty() ? "<not found>" : map.entityName.c_str(),
         static_cast<unsigned long long>(map.entityKlass), map.entityFields.size());
-    for (const auto* cc : { &map.coordX, &map.coordY, &map.coordZ, &map.coordPrevZ }) {
+    for (const auto* cc : { &map.coordX, &map.coordY, &map.coordZ, &map.coordPrevX, &map.coordPrevY, &map.coordPrevZ }) {
         if (!cc->valid) continue;
         if (cc->viaHolder) {
             std::printf("    %-10s    : Entity+0x%X (%s) -> %s+0x%X (%s) | m#%zu salt=0x%08X ops=[%s] = %.3f\n",
@@ -2615,7 +2690,7 @@ bool StalzoneResolver::WriteJsonReport(
 
     out << "  \"entity_codecs\": [\n";
     std::vector<const CoordAxisCodec*> codecs;
-    for (const auto* cc : { &map.coordX, &map.coordY, &map.coordZ, &map.coordPrevZ }) {
+    for (const auto* cc : { &map.coordX, &map.coordY, &map.coordZ, &map.coordPrevX, &map.coordPrevY, &map.coordPrevZ }) {
         if (cc->valid) codecs.push_back(cc);
     }
     for (std::size_t i = 0; i < codecs.size(); ++i) {
@@ -2789,7 +2864,7 @@ bool StalzoneResolver::WriteTextReport(
     dumpClassBlock("Matrix4f    ", map.matrix4fKlass, 0);
 
     std::fprintf(fp, "[4] DECODED ENTITY CODECS & LIVING TELEMETRY\n");
-    for (const auto* cc : { &map.coordX, &map.coordY, &map.coordZ, &map.coordPrevZ }) {
+    for (const auto* cc : { &map.coordX, &map.coordY, &map.coordZ, &map.coordPrevX, &map.coordPrevY, &map.coordPrevZ }) {
         if (!cc->valid) continue;
         std::fprintf(fp, "  %-10s: viaHolder=%s entity+0x%X(%s) inner+0x%X(%s) | Entity.m#%zu salt=0x%08X | ops=[%s] | lp=%.4f\n",
                      cc->axisName.c_str(), cc->viaHolder ? "true" : "false",

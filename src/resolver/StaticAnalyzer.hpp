@@ -14,6 +14,8 @@
 
 namespace szd {
 
+struct CodecProgram;
+
 // Canonical JVM instruction decoded from live HotSpot ConstMethod bytecodes.
 struct DecodedInsn {
     std::uint32_t pc = 0;
@@ -93,6 +95,17 @@ public:
         std::vector<CodecAluStep>& outSteps
     );
 
+    // Compiles any straight-line JVM number codec `T m(T value, int key)` (or slice) into a postfix CodecProgram.
+    [[nodiscard]] static bool CompileCodecProgram(
+        const std::vector<DecodedInsn>& insns,
+        char valueType,
+        std::int32_t keyArg,
+        bool isStaticMethod,
+        CodecProgram& outProg,
+        std::size_t startIdx = 0,
+        std::size_t endIdx = SIZE_MAX
+    );
+
 private:
     struct OpEntry {
         std::uint8_t width = 0;
@@ -159,8 +172,12 @@ public:
         CpMemberRef fieldRef;
         CpMemberRef cipherRef;
         bool hasCipher = false;
+        CpMemberRef cipherHolderFieldRef;
+        bool hasCipherHolderField = false;
         std::int32_t switchKey = 0;
         bool hasSwitchKey = false;
+        std::int32_t cipherCallKey = 0;
+        bool hasCipherCallKey = false;
     };
     [[nodiscard]] HolderDispatchHit TraceHolderDispatchField(
         std::uintptr_t implKlassVa,

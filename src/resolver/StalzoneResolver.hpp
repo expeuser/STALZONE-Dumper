@@ -90,6 +90,33 @@ struct AluOp {
     std::uint64_t imm = 0;
 };
 
+// General postfix stack codec VM matching STALZONE obfuscated T m(T, int) transforms.
+enum class CodecOp : std::uint8_t {
+    Value, Key, IConst, LConst,
+    IAdd, ISub, IMul, IAnd, IOr, IXor, IShl, IShr, IUShr, INeg,
+    LAdd, LSub, LMul, LAnd, LOr, LXor, LShl, LShr, LUShr, LNeg,
+    I2L, L2I, I2B, I2C, I2S
+};
+
+struct CodecInsn {
+    CodecOp op = CodecOp::Value;
+    std::int64_t operand = 0;
+};
+
+struct CodecProgram {
+    bool valid = false;
+    char type = 'I'; // 'I', 'J', 'F', 'D'
+    std::int32_t keyArg = 0;
+    std::vector<CodecInsn> insns;
+};
+
+[[nodiscard]] bool EvalCodecProgram(
+    const CodecProgram& prog,
+    std::uint64_t rawBits,
+    std::int32_t keyVal,
+    std::uint64_t& outBits
+) noexcept;
+
 struct CoordAxisCodec {
     std::string axisName;
     bool valid = false;
@@ -104,6 +131,7 @@ struct CoordAxisCodec {
     std::size_t getterMethodIdx = 0;
     std::uint32_t keySalt = 0;
     std::vector<AluOp> decodeOps;
+    CodecProgram program;
     double sampleValue = 0.0;
     bool usesPositionKey = false;
     std::uint32_t positionKeyOff = 0;
@@ -133,6 +161,14 @@ struct RotChannelInfo {
     std::uintptr_t getterCompiledEntry = 0;
     bool floatCodecVerified = false;
     std::vector<AluOp> floatDecodeOps;
+    CodecProgram floatProgram;
+    std::vector<std::pair<std::string, CodecProgram>> floatCandidatePrograms;
+    std::uint32_t cipherFieldOffset = 0;
+    std::string cipherOwnerClass;
+    std::string cipherMethodName;
+    std::string cipherMethodDesc;
+    std::int32_t cipherKeyArg = 0;
+    bool hasCipherKeyArg = false;
 };
 
 struct LivingTelemetryInfo {
@@ -233,6 +269,7 @@ struct StalzoneResolvedMap {
     CoordAxisCodec coordPrevZ;
     ResolvedFieldRef positionKeyField;
     LivingTelemetryInfo telemetry;
+    std::string clientEdition = "unknown"; // "global", "ru", or "unknown"
 
     // Unified Static + Runtime + Multi-Variant SDK Registries
     std::map<std::string, SdkClassEntry> sdkClasses;

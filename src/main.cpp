@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -505,12 +506,37 @@ int main(int argc, char** argv) {
     }
     szd::PrintJvmLayout(layout);
 
-    szd::JvmRuntime rt(proc, emu, layout);
-    if (!rt.Initialize(err)) {
-        std::fprintf(stderr, "[jvm] runtime init failed: %s\n", err.c_str());
-        PauseIfOwnConsole();
-        return 5;
+    auto tryInitRuntime = [&](std::unique_ptr<szd::JvmRuntime>& outRt) -> bool {
+        outRt = std::make_unique<szd::JvmRuntime>(proc, emu, layout);
+        if (!outRt->Initialize(err)) return false;
+        return outRt->Classes().size() >= 100;
+    };
+    std::unique_ptr<szd::JvmRuntime> rtPtr;
+    if (!tryInitRuntime(rtPtr)) {
+        if (opts.allowCache) {
+            std::printf("[LAYOUT] Cached layout failed live sanity check (%zu classes); rediscovering...\n",
+                        rtPtr ? rtPtr->Classes().size() : 0);
+            std::error_code ec;
+            std::filesystem::remove(opts.cachePath, ec);
+            layout = szd::JvmLayout{};
+            err.clear();
+            if (!szd::DiscoverJvmLayout(proc, emu, layout, err, opts.cachePath, true, opts.verbose)) {
+                std::fprintf(stderr, "[layout] rediscovery failed: %s\n", err.c_str());
+                PauseIfOwnConsole();
+                return 4;
+            }
+            if (!tryInitRuntime(rtPtr)) {
+                std::fprintf(stderr, "[jvm] runtime init failed: %s\n", err.c_str());
+                PauseIfOwnConsole();
+                return 5;
+            }
+        } else {
+            std::fprintf(stderr, "[jvm] runtime init failed: %s\n", err.c_str());
+            PauseIfOwnConsole();
+            return 5;
+        }
     }
+    szd::JvmRuntime& rt = *rtPtr;
     {
         std::size_t dynCount = 0;
         for (const auto& c : rt.Classes()) {
@@ -611,6 +637,12 @@ int main(int argc, char** argv) {
     }
 
     szd::StalzoneResolvedMap resolved{};
+    {
+        std::string lp = proc.ProcessPath();
+        for (char& ch : lp) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (lp.find("bin_global") != std::string::npos) resolved.clientEdition = "global";
+        else if (lp.find("bin_ru") != std::string::npos) resolved.clientEdition = "ru";
+    }
     if (opts.collect) {
         std::printf("[collect] Watching live ClassLoaderDataGraph for %u s...\n", opts.collectSec);
         const std::size_t newly = szd::SdkExporter::RunLiveCollector(

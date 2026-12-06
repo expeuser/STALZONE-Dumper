@@ -58,8 +58,11 @@ struct FieldChainResult {
     std::uint32_t holderFieldOffset = 0;
     std::string cipherDesc;
     CpMemberRef cipherRef;
+    std::uint32_t cipherFieldOffset = 0;
     bool hasSwitchKey = false;
     std::int32_t switchKey = 0;
+    bool hasCipherCallKey = false;
+    std::int32_t cipherCallKey = 0;
     std::vector<FieldChainResult> variants;
 };
 
@@ -209,8 +212,12 @@ struct FieldChainResult {
                     const std::int32_t arg1 = ints[1];
                     const std::int32_t arg2 = ints[0];
                     std::vector<FieldChainResult> cands;
-                    for (std::uintptr_t implVa : idx.ClassesReferencingClass(hCls->internalName)) {
-                        if (implVa == hCls->klassVa) continue;
+                    std::unordered_set<std::uintptr_t> seenImpls;
+                    std::vector<std::uintptr_t> implCandidates = idx.ImplementersOf(hCls->internalName);
+                    const auto refUsers = idx.ClassesReferencingClass(hCls->internalName);
+                    implCandidates.insert(implCandidates.end(), refUsers.begin(), refUsers.end());
+                    for (std::uintptr_t implVa : implCandidates) {
+                        if (implVa == hCls->klassVa || !seenImpls.insert(implVa).second) continue;
                         const auto hit = idx.TraceHolderDispatchField(implVa, c0.name, c0.descriptor, arg1, arg2);
                         if (!hit.ok) continue;
                         const auto* inf = LookupFieldInHierarchy(idx, implVa, hit.fieldRef.owner, hit.fieldRef.name, hit.fieldRef.descriptor);
@@ -231,8 +238,16 @@ struct FieldChainResult {
                             fc.cipherDesc = hit.cipherRef.owner + "." + hit.cipherRef.name + hit.cipherRef.descriptor;
                             fc.cipherRef = hit.cipherRef;
                         }
+                        if (hit.hasCipherHolderField) {
+                            if (const auto* cf = LookupFieldInHierarchy(idx, implVa, hit.cipherHolderFieldRef.owner,
+                                                                        hit.cipherHolderFieldRef.name, hit.cipherHolderFieldRef.descriptor)) {
+                                fc.cipherFieldOffset = cf->offset;
+                            }
+                        }
                         fc.hasSwitchKey = hit.hasSwitchKey;
                         fc.switchKey = hit.switchKey;
+                        fc.hasCipherCallKey = hit.hasCipherCallKey;
+                        fc.cipherCallKey = hit.cipherCallKey;
                         cands.push_back(std::move(fc));
                     }
                     if (!cands.empty()) {
@@ -478,6 +493,7 @@ void ResolveCoreAndStaticCoords(StaticIndex& idx, StalzoneResolvedMap& map) {
                 struct StaticCoordFound {
                     std::string getter;
                     std::vector<AluOp> ops;
+                    CodecProgram program;
                     FieldChainResult rawField;
                     FieldChainResult keyField;
                 };
@@ -498,10 +514,14 @@ void ResolveCoreAndStaticCoords(StaticIndex& idx, StalzoneResolvedMap& map) {
                         }
                         if (endIdx == 0) continue;
                         std::vector<CodecAluStep> steps;
-                        if (!BytecodeDecoder::ExtractCoordCodecSteps(ins, i + 1, endIdx, steps)) continue;
+                        const bool linearOk = BytecodeDecoder::ExtractCoordCodecSteps(ins, i + 1, endIdx, steps);
+                        CodecProgram prog{};
+                        const bool progOk = BytecodeDecoder::CompileCodecProgram(ins, 'D', 0, false, prog, i + 1, endIdx);
+                        if (!linearOk && !progOk) continue;
 
                         StaticCoordFound scf{};
                         scf.getter = ins[i].memberRef.name;
+                        scf.program = std::move(prog);
                         for (const auto& st : steps) {
                             AluOp ao{};
                             ao.imm = st.imm;
@@ -610,6 +630,7 @@ void ResolveCoreAndStaticCoords(StaticIndex& idx, StalzoneResolvedMap& map) {
                     }
                     if (chosen.valid) {
                         chosen.axisName = axisNames[axis];
+                        if (!chosen.program.valid && c.program.valid) chosen.program = c.program;
                         if (c.keyField.ok) {
                             chosen.usesPositionKey = true;
                             chosen.positionKeyOff = c.keyField.offset;
@@ -799,6 +820,13 @@ void ResolveCoreAndStaticCoords(StaticIndex& idx, StalzoneResolvedMap& map) {
                         if (const auto* f = LookupFieldInHierarchy(idx, map.worldKlass, ins.memberRef.owner, ins.memberRef.name, ins.memberRef.descriptor)) {
                             map.PutSdkField("World.players", "World", map.worldName, f->name, f->descriptor, f->offset, false,
                                             95, "static", "List iterated by World.getPlayerByName");
+                        }
+                    } else if ((ins.stdOp == 0xB6 || ins.stdOp == 0xB7) &&
+                               ins.memberRef.owner == map.worldName &&
+                               ins.memberRef.descriptor == "()Ljava/util/List;") {
+                        const auto fc = ResolveFieldReturnedByMethod(idx, map.worldKlass, ins.memberRef.name, ins.memberRef.descriptor);
+                        if (fc.ok) {
+                            RecordSdkFieldChain(map, "World.players", "World", map.worldName, fc, 94, "static", "player List via getter in World.getPlayerByName");
                         }
                     } else if (ins.stdOp == 0xB6 && ins.memberRef.owner == map.entityPlayerName &&
                                ins.memberRef.descriptor == "()Ljava/lang/String;") {
@@ -1176,28 +1204,57 @@ void ResolveCameraRotationStatic(StaticIndex& idx, StalzoneResolvedMap& map) {
                         chan.holderFieldOffset = fc.holderFieldOffset;
                         chan.innerFieldOffset = fc.offset;
                         chan.hasCipher = !fc.cipherDesc.empty();
-                        if (chan.hasCipher && fc.hasSwitchKey && fc.cipherRef.valid) {
+                        chan.cipherFieldOffset = fc.cipherFieldOffset;
+                        chan.cipherOwnerClass = fc.cipherRef.owner;
+                        chan.cipherMethodName = fc.cipherRef.name;
+                        chan.cipherMethodDesc = fc.cipherRef.descriptor;
+                        chan.hasCipherKeyArg = fc.hasCipherCallKey || fc.hasSwitchKey;
+                        chan.cipherKeyArg = fc.hasCipherCallKey ? fc.cipherCallKey : fc.switchKey;
+                        if (chan.hasCipher && fc.cipherRef.valid) {
                             const auto* ifaceCls = idx.PrimaryClass(fc.cipherRef.owner);
-                            for (std::uintptr_t implVa : idx.ClassesReferencingClass(fc.cipherRef.owner)) {
-                                if (ifaceCls != nullptr && implVa == ifaceCls->klassVa) continue;
+                            std::vector<std::uintptr_t> codecImpls;
+                            std::unordered_set<std::uintptr_t> seenCodec;
+                            auto addCands = [&](const std::vector<std::uintptr_t>& v) {
+                                for (std::uintptr_t x : v) {
+                                    if ((ifaceCls == nullptr || x != ifaceCls->klassVa) && seenCodec.insert(x).second) {
+                                        codecImpls.push_back(x);
+                                    }
+                                }
+                            };
+                            addCands(idx.ImplementersOf(fc.cipherRef.owner));
+                            addCands(idx.SubclassesRecursive(fc.cipherRef.owner));
+                            addCands(idx.ClassesReferencingClass(fc.cipherRef.owner));
+                            if (ifaceCls != nullptr && codecImpls.empty()) codecImpls.push_back(ifaceCls->klassVa);
+
+                            const std::int32_t keyArg = chan.hasCipherKeyArg ? chan.cipherKeyArg : 0;
+                            chan.floatCandidatePrograms.clear();
+                            for (std::uintptr_t implVa : codecImpls) {
                                 const auto* cm = idx.FindMethod(implVa, fc.cipherRef.name, fc.cipherRef.descriptor);
                                 if (cm == nullptr || cm->insns.empty()) continue;
-                                std::vector<CodecAluStep> fSteps;
-                                if (BytecodeDecoder::ExtractFloatCipherSteps(cm->insns, fc.switchKey, fSteps)) {
-                                    chan.floatDecodeOps.clear();
-                                    for (const auto& st : fSteps) {
-                                        AluOp ao{};
-                                        ao.imm = (st.kind == CodecAluStep::Kind::Rol || st.kind == CodecAluStep::Kind::Ror) ? st.rot : st.imm;
-                                        switch (st.kind) {
-                                        case CodecAluStep::Kind::Add: ao.kind = AluOp::Kind::AddImm; break;
-                                        case CodecAluStep::Kind::Sub: ao.kind = AluOp::Kind::SubImm; break;
-                                        case CodecAluStep::Kind::Xor: ao.kind = AluOp::Kind::XorImm; break;
-                                        case CodecAluStep::Kind::Rol: ao.kind = AluOp::Kind::RolImm; break;
-                                        case CodecAluStep::Kind::Ror: ao.kind = AluOp::Kind::RorImm; break;
-                                        }
-                                        chan.floatDecodeOps.push_back(ao);
+                                const std::string implClsName = idx.Jvm().ReadKlassName(implVa);
+                                CodecProgram prog{};
+                                if (BytecodeDecoder::CompileCodecProgram(cm->insns, 'F', keyArg, cm->method.IsStatic(), prog)) {
+                                    chan.floatCandidatePrograms.emplace_back(implClsName, prog);
+                                    if (!chan.floatProgram.valid && codecImpls.size() == 1) {
+                                        chan.floatProgram = prog;
                                     }
-                                    break;
+                                }
+                                if (chan.floatDecodeOps.empty()) {
+                                    std::vector<CodecAluStep> fSteps;
+                                    if (BytecodeDecoder::ExtractFloatCipherSteps(cm->insns, keyArg, fSteps)) {
+                                        for (const auto& st : fSteps) {
+                                            AluOp ao{};
+                                            ao.imm = (st.kind == CodecAluStep::Kind::Rol || st.kind == CodecAluStep::Kind::Ror) ? st.rot : st.imm;
+                                            switch (st.kind) {
+                                            case CodecAluStep::Kind::Add: ao.kind = AluOp::Kind::AddImm; break;
+                                            case CodecAluStep::Kind::Sub: ao.kind = AluOp::Kind::SubImm; break;
+                                            case CodecAluStep::Kind::Xor: ao.kind = AluOp::Kind::XorImm; break;
+                                            case CodecAluStep::Kind::Rol: ao.kind = AluOp::Kind::RolImm; break;
+                                            case CodecAluStep::Kind::Ror: ao.kind = AluOp::Kind::RorImm; break;
+                                            }
+                                            chan.floatDecodeOps.push_back(ao);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1440,6 +1497,19 @@ void ResolveAffiliationStatic(StaticIndex& idx, StalzoneResolvedMap& map) {
                                     if (fc.ok && !map.sdkFields.count("Alliance.color")) {
                                         RecordSdkFieldChain(map, "Alliance.color", "Alliance", retCls, fc, 88, "static", "int getter on Alliance");
                                     }
+                                } else {
+                                    bool hasDisplayAnchor = false;
+                                    for (const auto& ai : am.insns) {
+                                        if ((ai.stdOp == 0x12 || ai.stdOp == 0x13) && ai.stringVal.find("stalker.alliance.name.") != std::string::npos) {
+                                            hasDisplayAnchor = true;
+                                            break;
+                                        }
+                                    }
+                                    if (hasDisplayAnchor) {
+                                        map.PutSdkMethod("Alliance.getDisplayName", "Alliance", retCls, am.method.name, am.method.descriptor,
+                                                         am.method.flags, am.method.methodVa, am.method.nmethodVa, am.method.codeSpan,
+                                                         94, "static", "localized alliance display name");
+                                    }
                                 }
                                 const auto aArgs = ArgDescriptorsOf(am.method.descriptor);
                                 const std::string aRet = DescriptorInternalName(ReturnDescriptorOf(am.method.descriptor));
@@ -1448,6 +1518,22 @@ void ResolveAffiliationStatic(StaticIndex& idx, StalzoneResolvedMap& map) {
                                         map.PutSdkClass("AllianceRelation", aRet, rel->klassVa, 94, "static", "FRIENDLY/HOSTILE relation enum");
                                         map.PutSdkMethod("Alliance.getRelation", "Alliance", retCls, am.method.name, am.method.descriptor,
                                                          am.method.flags, am.method.methodVa, am.method.nmethodVa, am.method.codeSpan, 94, "static", "relation compare");
+                                        const std::string relPlrDesc = "(L" + map.entityPlayerName + ";)L" + aRet + ";";
+                                        for (const auto& am2 : idx.MethodsOf(ac->klassVa)) {
+                                            if (!am2.method.IsStatic() && am2.method.descriptor == relPlrDesc) {
+                                                map.PutSdkMethod("Alliance.getRelationToPlayer", "Alliance", retCls, am2.method.name, am2.method.descriptor,
+                                                                 am2.method.flags, am2.method.methodVa, am2.method.nmethodVa, am2.method.codeSpan,
+                                                                 93, "static", "relation to EntityPlayer");
+                                            }
+                                        }
+                                        const std::string btwDesc = "(L" + map.entityPlayerName + ";L" + map.entityPlayerName + ";)L" + aRet + ";";
+                                        for (const auto& rm : idx.MethodsOf(rel->klassVa)) {
+                                            if (rm.method.IsStatic() && rm.method.descriptor == btwDesc) {
+                                                map.PutSdkMethod("AllianceRelation.betweenPlayers", "AllianceRelation", aRet, rm.method.name, rm.method.descriptor,
+                                                                 rm.method.flags, rm.method.methodVa, rm.method.nmethodVa, rm.method.codeSpan,
+                                                                 94, "static", "static player-vs-player relation");
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1498,7 +1584,22 @@ void ResolveAffiliationStatic(StaticIndex& idx, StalzoneResolvedMap& map) {
                                 if (!im.method.IsStatic() && im.method.descriptor == epDesc) {
                                     map.PutSdkMethod("NpcFactionInfo.isFriendlyTo", "NpcFactionInfo", infoCls, im.method.name, im.method.descriptor,
                                                      im.method.flags, im.method.methodVa, im.method.nmethodVa, im.method.codeSpan, 93, "static", "(EntityPlayer)Z");
-                                    break;
+                                } else if (!im.method.IsStatic() && ArgDescriptorsOf(im.method.descriptor).empty()) {
+                                    const std::string dispCls = DescriptorInternalName(ReturnDescriptorOf(im.method.descriptor));
+                                    if (!dispCls.empty()) {
+                                        if (const auto* dc = idx.PrimaryClass(dispCls)) {
+                                            int hits = 0;
+                                            for (const auto& df : idx.FieldsOf(dc->klassVa)) {
+                                                if (df.name == "FRIENDLY" || df.name == "AGGRESSIVE" || df.name == "DEFAULT") ++hits;
+                                            }
+                                            if (hits == 3) {
+                                                map.PutSdkClass("NpcFactionDisposition", dispCls, dc->klassVa, 95, "static", "FRIENDLY/AGGRESSIVE/DEFAULT enum");
+                                                map.PutSdkMethod("NpcFactionInfo.getLocalDisposition", "NpcFactionInfo", infoCls, im.method.name, im.method.descriptor,
+                                                                 im.method.flags, im.method.methodVa, im.method.nmethodVa, im.method.codeSpan,
+                                                                 94, "static", "client-local faction disposition");
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1665,6 +1766,21 @@ void ResolveSkeletonAndBonesStatic(StaticIndex& idx, StalzoneResolvedMap& map) {
                                              sm.method.flags, sm.method.methodVa, sm.method.nmethodVa, sm.method.codeSpan, 93, "static", "(I)Bone");
                         }
                     }
+                    if (!stateName.empty()) {
+                        for (std::uintptr_t iv : idx.ClassesReferencingClass(stateName)) {
+                            const std::string iname = idx.Jvm().ReadKlassName(iv);
+                            const auto impls = idx.ImplementersOf(iname);
+                            if (std::find(impls.begin(), impls.end(), stateVa) == impls.end()) continue;
+                            for (const auto& im : idx.MethodsOf(iv)) {
+                                if (!im.method.IsStatic() && im.method.descriptor == "()L" + stateName + ";") {
+                                    map.PutSdkClass("SkeletonPoseSource", iname, iv, 94, "static", "SkeletonState interface declaring ()SkeletonState");
+                                    map.PutSdkMethod("SkeletonPoseSource.getPose", "SkeletonPoseSource", iname, im.method.name, im.method.descriptor,
+                                                     im.method.flags, im.method.methodVa, im.method.nmethodVa, im.method.codeSpan, 94, "static", "()SkeletonState");
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     break;
                 }
             }
@@ -1763,7 +1879,53 @@ void ResolveEntityBoneAndInterpolationStatic(StaticIndex& idx, StalzoneResolvedM
         std::unordered_set<std::uintptr_t> ns2(n2.begin(), n2.end());
         for (std::uintptr_t kva : n1) {
             if (ns2.count(kva)) {
-                map.PutSdkClass("Npc", idx.Jvm().ReadKlassName(kva), kva, 97, "static", "NPCDialogOptions + NpcDeathTime");
+                const std::string npcCls = idx.Jvm().ReadKlassName(kva);
+                map.PutSdkClass("Npc", npcCls, kva, 97, "static", "NPCDialogOptions + NpcDeathTime");
+                for (const auto& nm : idx.MethodsOf(kva)) {
+                    if (!nm.method.IsStatic() && nm.method.descriptor == "()Z") {
+                        for (const auto& ni : nm.insns) {
+                            if (ni.stdOp == 0xB2 && ni.memberRef.name == "SNEAKING") {
+                                map.PutSdkMethod("Npc.isSneaking", "Npc", npcCls, nm.method.name, nm.method.descriptor,
+                                                 nm.method.flags, nm.method.methodVa, nm.method.nmethodVa, nm.method.codeSpan,
+                                                 94, "static", "compares pose to SNEAKING");
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (map.sdkClasses.count("BodyModel") && map.sdkClasses.count("CharacterAnimationController")) {
+                    const std::string bm = map.sdkClasses["BodyModel"].className;
+                    const std::string cc = map.sdkClasses["CharacterAnimationController"].className;
+                    for (std::uintptr_t ava : idx.ClassesReferencingClass(bm)) {
+                        if (ava == kva || (map.sdkClasses.count("PlayerAnimation") && ava == map.sdkClasses["PlayerAnimation"].klassVa)) continue;
+                        bool hasBm = false, hasCc = false, hasNpcCtor = false;
+                        for (const auto& af : idx.FieldsOf(ava)) {
+                            if (af.descriptor == "L" + bm + ";") hasBm = true;
+                            else if (af.descriptor == "L" + cc + ";") hasCc = true;
+                        }
+                        for (const auto& am : idx.MethodsOf(ava)) {
+                            if (am.method.name == "<init>" && !ArgDescriptorsOf(am.method.descriptor).empty() &&
+                                ArgDescriptorsOf(am.method.descriptor)[0] == "L" + npcCls + ";") {
+                                hasNpcCtor = true;
+                            }
+                        }
+                        if (hasBm && hasCc && hasNpcCtor) {
+                            const std::string naName = idx.Jvm().ReadKlassName(ava);
+                            map.PutSdkClass("NpcAnimation", naName, ava, 95, "static", "NPC ctor + BodyModel + CharacterAnimationController");
+                            for (const auto& nf : idx.FieldsOf(kva)) {
+                                if (!nf.IsStatic() && nf.descriptor.front() == 'L') {
+                                    const std::string ft = DescriptorInternalName(nf.descriptor);
+                                    if (idx.InheritsFrom(ava, ft)) {
+                                        map.PutSdkField("Npc.animation", "Npc", npcCls, nf.name, nf.descriptor, nf.offset, false,
+                                                        94, "static", "NpcAnimation field on Npc");
+                                        break;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
                 break;
             }
         }
@@ -1816,6 +1978,27 @@ void ResolveEntityBoneAndInterpolationStatic(StaticIndex& idx, StalzoneResolvedM
     for (std::uintptr_t kva : idx.ClassesWithString("Shouldn't read mutants from NBT!")) {
         const std::string mn = idx.Jvm().ReadKlassName(kva);
         map.PutSdkClass("Mutant", mn, kva, 97, "static", "\"Shouldn't read mutants from NBT!\"");
+        if (map.sdkClasses.count("DynamicAnimationContext")) {
+            const std::string dynCls = map.sdkClasses["DynamicAnimationContext"].className;
+            for (const auto& mb : idx.MethodsOf(kva)) {
+                if (!mb.method.IsStatic() && ArgDescriptorsOf(mb.method.descriptor).empty()) {
+                    const std::string retCls = DescriptorInternalName(ReturnDescriptorOf(mb.method.descriptor));
+                    if (const auto* hc = retCls.empty() ? nullptr : idx.PrimaryClass(retCls)) {
+                        for (const auto& hf : idx.FieldsOf(hc->klassVa)) {
+                            if (!hf.IsStatic() && hf.descriptor == "L" + dynCls + ";") {
+                                map.PutSdkClass("MutantAnimationHandler", retCls, hc->klassVa, 95, "static", "DynamicAnimationContext field handler");
+                                map.PutSdkMethod("Mutant.getAnimationHandler", "Mutant", mn, mb.method.name, mb.method.descriptor,
+                                                 mb.method.flags, mb.method.methodVa, mb.method.nmethodVa, mb.method.codeSpan,
+                                                 94, "static", "mutant handler getter");
+                                map.PutSdkField("MutantAnimationHandler.context", "MutantAnimationHandler", retCls, hf.name, hf.descriptor, hf.offset, false,
+                                                94, "static", "DynamicAnimationContext field");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (map.sdkClasses.count("Vector3d")) {
             const std::string v3d = map.sdkClasses["Vector3d"].className;
             for (const auto& mb : idx.MethodsOf(kva)) {
@@ -2060,6 +2243,27 @@ void ResolveEntityBoneAndInterpolationStatic(StaticIndex& idx, StalzoneResolvedM
                                     "prevX encrypted D field getter inside Entity");
             }
         }
+        // Populate coordPrevX / coordPrevY / coordPrevZ codecs from resolved prev fields + positionKey
+        auto fillPrevCodec = [&](CoordAxisCodec& dst, const char* axName, const char* sdkFieldKey, const CoordAxisCodec& curAxis) {
+            const auto fit = map.sdkFields.find(sdkFieldKey);
+            if (fit == map.sdkFields.end()) return;
+            const auto& f = fit->second;
+            dst.valid = true;
+            dst.axisName = axName;
+            dst.viaHolder = f.viaHolder;
+            dst.entityFieldOff = f.viaHolder ? f.holderFieldOffset : f.offset;
+            dst.entityFieldName = f.viaHolder ? f.holderFieldName : f.name;
+            dst.holderInnerOff = f.viaHolder ? f.innerFieldOffset : 0;
+            dst.holderInnerName = f.viaHolder ? f.innerFieldName : "";
+            dst.holderClassName = f.holderClass;
+            if (dst.decodeOps.empty()) dst.decodeOps = curAxis.decodeOps;
+            if (!dst.program.valid && curAxis.program.valid) dst.program = curAxis.program;
+            dst.usesPositionKey = curAxis.usesPositionKey || (map.positionKeyField.offset != 0);
+            dst.positionKeyOff = curAxis.positionKeyOff != 0 ? curAxis.positionKeyOff : map.positionKeyField.offset;
+        };
+        fillPrevCodec(map.coordPrevX, "prevX", "Entity.rawPrevX", map.coordX);
+        fillPrevCodec(map.coordPrevY, "prevY", "Entity.rawPrevY", map.coordY);
+        fillPrevCodec(map.coordPrevZ, "prevZ", "Entity.rawPrevZ", map.coordZ);
     }
 
     // SkeletonDebugRenderer: GL11.glLineWidth(F)V in (SkeletonState, Skeleton)V
