@@ -6,6 +6,7 @@
 
 ## Возможности
 
+- **Dual-Mode (`v3.0.0-beta`, RPM + Universal DMA):** один и тот же движок работает как с основного ПК через `ReadProcessMemory` (`--rpm`, без внешних DLL), так и со второго ПК через универсальный MemProcFS/LeechCore DMA (`--dma [device]` / `--device` / `--memmap`) со встроенными `vmm.dll`/`leechcore.dll`/`FTD3XX*.dll`, автопробингом популярных плат (**CaptainDMA 35T/75T/100T**, **ScreamerM2/R1/R2/M2x4**, **PCIeSquirrel**, **Enigma X1**, **ZDMA**, **StarkDMA**, **RaptorDMA**, **Xilinx SP605/AC701**, **FT2232H**, **USB3380**, **RawUDP** и кастомных `leechcore_device_*.dll`), `4 КБ` page cache + `VMMDLL_Scatter` батчингом и TEB-сканом через VAD/VFS без WinAPI. При запуске двойным кликом без флагов появляется выбор режима `[1] Standard / [2] DMA`.
 - **Dynamic HotSpot Layout (`v4`) + All-ClassLoader Discovery:** автоматическое определение `narrow_shift`, `Klass` / `oop` / `ConstantPool` / `ConstantPoolCache` / `Method` / `ConstMethod` (декодеры `name`/`sig` находятся через эмуляцию без RVA), сбор классов по **всем `ClassLoaderData`** (`Bootstrap`, `SystemClassLoader` и динамические/временные child-лоадеры) с режимом добора `--collect` и автоматической самопроверкой кэша (`>= 100` классов) с переоткрытием при устаревании.
 - **Live Bytecode Decoder & Postfix Codec VM (`v2.4.0`):** декодирование перестановленных живых опкодов байткода STALZONE (`ConstMethod`), прямых `ldc`/`ldc_w`, quickened `ConstantPoolCache` / `resolved_references`, свёртывания расшифрованных строк, `(II)`-трассировщик полиморфных холдер-методов с захватом `this.codec` поля и `key`-аргументов, а также полноценная стековая **VM `CodecProgram`** (`CompileCodecProgram` / `EvalCodecProgram` / `sz_sdk::codec_vm::RunCodec`) с поддержкой `imul`, `ishr`, `ineg`, `l*`, `i2l`/`l2i`/`i2*` для произвольных `double`/`float`/`int`/`long` шифров.
 - **Hybrid Static + Runtime Resolvers (`v2.4.0`):** объединение живого обхода кучи/JIT и перекрёстного статического графа байткода (с полем `variants[]` в JSON-отчёте и автоопределением сборки `kClientEdition` `global`/`ru`):
@@ -42,6 +43,10 @@ cmake --build build -j 8
    - `jvm_layout_cache.json` — кэш измеренного layout по SHA-256 `jvm.dll`.
 
 ```text
+--rpm                 Принудительно локальный режим ReadProcessMemory (без меню выбора)
+--dma [device]        Универсальный DMA-режим (по умолчанию auto: FT601 fpga / algo=0,2,3,1 / ft2232h / usb3380; алиасы: captain, screamer, squirrel, enigma, zdma, algo0..3)
+--device <arg>        Явная строка устройства LeechCore/MemProcFS (включает --dma)
+--memmap <path|auto>  Файл карты физической памяти (mmap.txt) или 'auto' для MemProcFS
 --proc <name.exe>     Указать имя процесса вручную (по умолчанию автопоиск stalzonew.exe / stalzone.exe / jvm.dll)
 --pid <pid>           Подключиться по PID (dec или hex)
 --classes [substr]    Список всех загруженных классов по всем ClassLoaderData (с фильтром и тегом [sys]/[dyn]/[boot])

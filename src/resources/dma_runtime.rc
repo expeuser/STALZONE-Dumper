@@ -1,0 +1,7 @@
+#include "ResourceIds.hpp"
+
+IDR_DLL_VMM          RCDATA "../../runtime/vmm.dll"
+IDR_DLL_LEECHCORE    RCDATA "../../runtime/leechcore.dll"
+IDR_DLL_FTD3XX       RCDATA "../../runtime/FTD3XX.dll"
+IDR_DLL_FTD3XXWU     RCDATA "../../runtime/FTD3XXWU.dll"
+IDR_DLL_VCRUNTIME140 RCDATA "../../runtime/vcruntime140.dll"

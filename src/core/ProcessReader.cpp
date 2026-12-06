@@ -1,4 +1,5 @@
 #include "core/ProcessReader.hpp"
+#include "core/DmaBackend.hpp"
 
 #include <TlHelp32.h>
 #include <Psapi.h>
@@ -43,7 +44,70 @@ namespace {
 
 } // namespace
 
+ProcessReader::ProcessReader() noexcept = default;
+ProcessReader::~ProcessReader() {
+    Detach();
+    DisableDmaMode();
+}
+
+bool ProcessReader::EnableDmaMode(std::string_view deviceArg, std::string& outError, bool verbose, std::string_view memmapPath) {
+    Detach();
+    if (!dma_) dma_ = std::make_unique<DmaBackend>();
+    if (!dma_->Connect(deviceArg, outError, verbose, memmapPath)) {
+        dma_.reset();
+        mode_ = AccessMode::LocalRpm;
+        return false;
+    }
+    mode_ = AccessMode::DmaFpga;
+    outError.clear();
+    return true;
+}
+
+void ProcessReader::DisableDmaMode() noexcept {
+    Detach();
+    if (dma_) {
+        dma_->Disconnect();
+        dma_.reset();
+    }
+    mode_ = AccessMode::LocalRpm;
+}
+
+std::string ProcessReader::DmaDeviceArg() const {
+    return dma_ ? dma_->ActiveDeviceArg() : std::string{};
+}
+
+std::string ProcessReader::ModeLabel() const {
+    if (mode_ == AccessMode::DmaFpga) {
+        const std::string dev = DmaDeviceArg();
+        return "DMA (" + (dev.empty() ? std::string("fpga") : dev) + ")";
+    }
+    return "RPM (Local PC)";
+}
+
+bool ProcessReader::IsAttached() const noexcept {
+    if (mode_ == AccessMode::DmaFpga) {
+        return dma_ != nullptr && dma_->IsAttached();
+    }
+    return process_.IsValid() && pid_ != 0;
+}
+
+std::uint32_t ProcessReader::Pid() const noexcept {
+    return (mode_ == AccessMode::DmaFpga && dma_) ? dma_->Pid() : pid_;
+}
+
+std::string ProcessReader::ProcessPath() const {
+    return (mode_ == AccessMode::DmaFpga && dma_) ? dma_->ProcessPath() : processPath_;
+}
+
 bool ProcessReader::AttachByName(std::string_view processName, std::string& outError) {
+    if (mode_ == AccessMode::DmaFpga) {
+        pageCache_.clear();
+        if (!dma_) {
+            outError = "DMA backend is not connected.";
+            return false;
+        }
+        return dma_->AttachByName(processName, outError);
+    }
     Detach();
     UniqueHandle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
     if (!snap.IsValid()) {
@@ -75,6 +139,14 @@ bool ProcessReader::AttachByName(std::string_view processName, std::string& outE
 }
 
 bool ProcessReader::AttachAutoStalzone(std::string& outError) {
+    if (mode_ == AccessMode::DmaFpga) {
+        pageCache_.clear();
+        if (!dma_) {
+            outError = "DMA backend is not connected.";
+            return false;
+        }
+        return dma_->AttachAutoStalzone(outError);
+    }
     if (AttachByName("stalzonew.exe", outError)) return true;
     if (AttachByName("stalzone.exe", outError)) return true;
 
@@ -124,6 +196,14 @@ bool ProcessReader::AttachAutoStalzone(std::string& outError) {
 }
 
 bool ProcessReader::AttachByPid(std::uint32_t pid, std::string& outError) {
+    if (mode_ == AccessMode::DmaFpga) {
+        pageCache_.clear();
+        if (!dma_) {
+            outError = "DMA backend is not connected.";
+            return false;
+        }
+        return dma_->AttachByPid(pid, outError);
+    }
     Detach();
     UniqueHandle proc(OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid));
     if (!proc.IsValid()) {
@@ -145,14 +225,48 @@ bool ProcessReader::AttachByPid(std::uint32_t pid, std::string& outError) {
 }
 
 void ProcessReader::Detach() noexcept {
+    if (dma_) dma_->DetachProcess();
     process_.Reset();
     pid_ = 0;
     processPath_.clear();
     pageCache_.clear();
 }
 
+void ProcessReader::PrefetchRange(std::uintptr_t va, std::size_t size) const {
+    if (mode_ != AccessMode::DmaFpga || !dma_ || !dma_->IsAttached() || size == 0 || !IsValidUserPtr(va)) {
+        return;
+    }
+    const std::uintptr_t firstPage = va & ~0xFFFULL;
+    const std::uintptr_t lastPage = (va + size - 1) & ~0xFFFULL;
+    std::vector<std::uintptr_t> missing;
+    for (std::uintptr_t p = firstPage; p <= lastPage; p += 0x1000ULL) {
+        if (pageCache_.find(p) == pageCache_.end()) {
+            missing.push_back(p);
+        }
+        if (missing.size() >= 2048) break;
+    }
+    if (missing.size() <= 1) return;
+    std::vector<std::vector<std::uint8_t>> pages;
+    std::vector<bool> valid;
+    dma_->ReadPagesScatter(missing, pages, valid, false);
+    for (std::size_t i = 0; i < missing.size(); ++i) {
+        CachedPage cp{};
+        cp.valid = valid[i];
+        if (valid[i] && pages[i].size() == 4096) {
+            std::memcpy(cp.bytes, pages[i].data(), 4096);
+        }
+        pageCache_.emplace(missing[i], cp);
+    }
+}
+
 bool ProcessReader::ReadRaw(std::uintptr_t va, void* outBuf, std::size_t size) const {
-    if (!process_.IsValid() || outBuf == nullptr || size == 0 || !IsValidUserPtr(va)) {
+    if (outBuf == nullptr || size == 0 || !IsValidUserPtr(va)) {
+        return false;
+    }
+    if (mode_ == AccessMode::DmaFpga) {
+        return dma_ != nullptr && dma_->ReadRaw(va, outBuf, size, true);
+    }
+    if (!process_.IsValid()) {
         return false;
     }
     SIZE_T bytesRead = 0;
@@ -174,6 +288,17 @@ bool ProcessReader::ReadPage(std::uintptr_t pageAlignedVa, std::uint8_t outPage[
     }
 
     CachedPage cp{};
+    if (mode_ == AccessMode::DmaFpga) {
+        if (dma_ != nullptr && IsValidUserPtr(base) && dma_->ReadRaw(base, cp.bytes, 4096, false)) {
+            cp.valid = true;
+            pageCache_.emplace(base, cp);
+            std::memcpy(outPage, cp.bytes, 4096);
+            return true;
+        }
+        cp.valid = false;
+        pageCache_.emplace(base, cp);
+        return false;
+    }
     SIZE_T bytesRead = 0;
     if (process_.IsValid() && IsValidUserPtr(base) &&
         ReadProcessMemory(process_.Get(), reinterpret_cast<LPCVOID>(base), cp.bytes, 4096, &bytesRead) != FALSE &&
@@ -190,8 +315,11 @@ bool ProcessReader::ReadPage(std::uintptr_t pageAlignedVa, std::uint8_t outPage[
 }
 
 bool ProcessReader::ReadCached(std::uintptr_t va, void* outBuf, std::size_t size) const {
-    if (!process_.IsValid() || outBuf == nullptr || size == 0 || !IsValidUserPtr(va)) {
+    if (!IsAttached() || outBuf == nullptr || size == 0 || !IsValidUserPtr(va)) {
         return false;
+    }
+    if (mode_ == AccessMode::DmaFpga && size > 4096) {
+        PrefetchRange(va, size);
     }
     auto* dst = static_cast<std::uint8_t*>(outBuf);
     std::size_t remaining = size;
@@ -214,6 +342,9 @@ bool ProcessReader::ReadCached(std::uintptr_t va, void* outBuf, std::size_t size
 }
 
 std::optional<RemoteModuleInfo> ProcessReader::FindModule(std::string_view moduleName) const {
+    if (mode_ == AccessMode::DmaFpga) {
+        return dma_ ? dma_->FindModule(moduleName) : std::nullopt;
+    }
     if (!process_.IsValid()) {
         return std::nullopt;
     }
@@ -275,6 +406,9 @@ std::optional<RemoteModuleInfo> ProcessReader::FindModule(std::string_view modul
 }
 
 std::vector<MemoryRegionInfo> ProcessReader::QueryRegions(std::uintptr_t minVa, std::uintptr_t maxVa) const {
+    if (mode_ == AccessMode::DmaFpga) {
+        return dma_ ? dma_->QueryRegions(minVa, maxVa) : std::vector<MemoryRegionInfo>{};
+    }
     std::vector<MemoryRegionInfo> regions;
     if (!process_.IsValid()) {
         return regions;
@@ -308,6 +442,9 @@ std::vector<MemoryRegionInfo> ProcessReader::QueryRegions(std::uintptr_t minVa, 
 }
 
 std::optional<MemoryRegionInfo> ProcessReader::QueryRegionAt(std::uintptr_t va) const {
+    if (mode_ == AccessMode::DmaFpga) {
+        return dma_ ? dma_->QueryRegionAt(va) : std::nullopt;
+    }
     if (!process_.IsValid()) {
         return std::nullopt;
     }
@@ -326,6 +463,9 @@ std::optional<MemoryRegionInfo> ProcessReader::QueryRegionAt(std::uintptr_t va) 
 }
 
 std::vector<std::uintptr_t> ProcessReader::EnumerateThreadTebs() const {
+    if (mode_ == AccessMode::DmaFpga) {
+        return dma_ ? dma_->EnumerateThreadTebs() : std::vector<std::uintptr_t>{};
+    }
     std::vector<std::uintptr_t> tebs;
     if (!process_.IsValid() || pid_ == 0) {
         return tebs;
@@ -369,6 +509,9 @@ std::vector<std::uintptr_t> ProcessReader::EnumerateThreadTebs() const {
 }
 
 std::string ProcessReader::ComputeModuleFileSha256(const RemoteModuleInfo& mod) const {
+    if (mode_ == AccessMode::DmaFpga) {
+        return dma_ ? dma_->ComputeModuleDigestSha256(mod) : std::string{};
+    }
     if (mod.fullPath.empty()) {
         return {};
     }

@@ -19,6 +19,7 @@ CMakeFiles/
 
 # Local release package & live runtime dump outputs (keep personal dumps/IGNs out of git)
 release/
+runtime/
 sz_dump.txt
 sz_dump_report.json
 sz_sdk.hpp

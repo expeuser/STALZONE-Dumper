@@ -1,4 +1,5 @@
 #include "core/ProcessReader.hpp"
+#include "core/DmaBackend.hpp"
 #include "emu/RemoteEmulator.hpp"
 #include "jvm/JvmLayout.hpp"
 #include "jvm/JvmRuntime.hpp"
@@ -7,6 +8,7 @@
 #include "resolver/StaticAnalyzer.hpp"
 
 #include <Windows.h>
+#include <io.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -14,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -36,6 +39,10 @@ std::string ResolveExeRelative(const std::string& p) {
 }
 
 struct CliOptions {
+    bool useDma = false;
+    bool modeExplicit = false;
+    std::string dmaDevice = "auto";
+    std::string dmaMemmap;
     std::string procName;
     std::uint32_t pid = 0;
     std::string classFilter;
@@ -73,8 +80,16 @@ void PauseIfOwnConsole() noexcept {
 
 void PrintHelp(const char* argv0) {
     std::printf(
-        "sz_dumper - External Universal Non-Static STALZONE JVM Dumper & Resolver (CLI)\n"
+        "sz_dumper v3.0.0-beta - External Dual-Mode STALZONE JVM Dumper & Resolver (CLI)\n"
         "Usage: %s [options]\n\n"
+        "Access backend (dual-mode):\n"
+        "  --rpm                 Standard local ReadProcessMemory mode (default with CLI flags)\n"
+        "  --dma [device]        Universal DMA mode via MemProcFS/LeechCore (default: auto-probe\n"
+        "                        CaptainDMA 35T/75T/100T, ScreamerM2, Squirrel, Enigma X1, ZDMA,\n"
+        "                        StarkDMA, RaptorDMA, SP605/AC701, FT2232H, USB3380; aliases:\n"
+        "                        fpga, algo0..3, ft2232h, usb3380, rawudp://<ip>:<port>, etc.)\n"
+        "  --device <arg>        Explicit LeechCore/MemProcFS device string (implies --dma)\n"
+        "  --memmap <path|auto>  Physical memory map file (mmap.txt) or 'auto' for MemProcFS\n\n"
         "Target selection:\n"
         "  --proc <name.exe>     Process name to attach (default: auto stalzonew.exe / stalzone.exe / jvm.dll)\n"
         "  --pid <pid>           Attach directly by decimal or hex PID\n\n"
@@ -246,6 +261,29 @@ bool ParseArgs(int argc, char** argv, CliOptions& opts, std::string& outErr) {
                 return false;
             }
             opts.outHppPath = argv[++i];
+        } else if (arg == "--rpm") {
+            opts.useDma = false;
+            opts.modeExplicit = true;
+        } else if (arg == "--dma") {
+            opts.useDma = true;
+            opts.modeExplicit = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                opts.dmaDevice = argv[++i];
+            }
+        } else if (arg == "--device") {
+            if (i + 1 >= argc) {
+                outErr = "--device requires an argument (e.g. auto, fpga, fpga://algo=2, usb3380)";
+                return false;
+            }
+            opts.useDma = true;
+            opts.modeExplicit = true;
+            opts.dmaDevice = argv[++i];
+        } else if (arg == "--memmap") {
+            if (i + 1 >= argc) {
+                outErr = "--memmap requires a file path or 'auto'";
+                return false;
+            }
+            opts.dmaMemmap = argv[++i];
         } else if (arg == "--no-report") {
             opts.noReport = true;
         } else if (arg == "--quiet") {
@@ -459,7 +497,63 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // Bare launch in an interactive console offers a quick choice between Standard (RPM) and universal DMA.
+    if (argc == 1 && !opts.modeExplicit && _isatty(_fileno(stdin)) != 0) {
+        const bool dmaReady = szd::IsDmaRuntimeAvailable();
+        std::printf(
+            "====================================================================\n"
+            "  sz_dumper v3.0.0-beta - External STALZONE JVM Dumper (Dual-Mode)\n"
+            "====================================================================\n"
+            "  [1] Standard (Local PC / ReadProcessMemory)\n"
+            "  [2] DMA      (2nd PC / Universal FPGA & LeechCore Boards) [%s]\n"
+            "      Boards: CaptainDMA 35T/75T/100T, ScreamerM2, PCIeSquirrel,\n"
+            "              Enigma X1, ZDMA, StarkDMA, RaptorDMA, FT2232H, USB3380\n"
+            "Select mode [1/2, Enter=1]: ",
+            dmaReady ? "runtime: ready" : "runtime: DLLs missing");
+        std::fflush(stdout);
+        std::string line;
+        if (std::getline(std::cin, line)) {
+            if (!line.empty() && line.front() == '2') {
+                opts.useDma = true;
+                std::printf(
+                    "Presets: Enter=auto (all boards), fpga, algo0..3, ft2232h, usb3380, rawudp://..., or custom\n"
+                    "DMA device [Enter = auto]: ");
+                std::fflush(stdout);
+                std::string devLine;
+                if (std::getline(std::cin, devLine) && !devLine.empty()) {
+                    opts.dmaDevice = devLine;
+                }
+            }
+        }
+        std::printf("\n");
+    }
+
     szd::ProcessReader proc;
+    if (opts.useDma) {
+        std::string resolvedMemmap;
+        if (!opts.dmaMemmap.empty()) {
+            resolvedMemmap = (opts.dmaMemmap == "auto" || opts.dmaMemmap == "AUTO")
+                                 ? opts.dmaMemmap
+                                 : ResolveExeRelative(opts.dmaMemmap);
+        }
+        if (opts.verbose) {
+            std::printf("[dma] Initializing MemProcFS backend (device=%s%s%s)...\n",
+                        opts.dmaDevice.c_str(),
+                        resolvedMemmap.empty() ? "" : ", memmap=",
+                        resolvedMemmap.empty() ? "" : resolvedMemmap.c_str());
+        }
+        if (!proc.EnableDmaMode(opts.dmaDevice, err, false, resolvedMemmap)) {
+            std::fprintf(stderr, "[dma] init failed: %s\n", err.c_str());
+            PauseIfOwnConsole();
+            return 2;
+        }
+        if (opts.verbose) {
+            std::printf("[dma] Connected via %s\n", proc.ModeLabel().c_str());
+        }
+    } else if (opts.verbose) {
+        std::printf("[mode] backend=%s\n", proc.ModeLabel().c_str());
+    }
+
     bool attached = false;
     if (opts.pid != 0) {
         attached = proc.AttachByPid(opts.pid, err);

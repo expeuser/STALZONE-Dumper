@@ -734,9 +734,11 @@ private:
         const std::uintptr_t csLo = classSpace_;
         const std::uintptr_t csHi = classSpace_ + kClassSpaceSize;
 
+        std::size_t slotsTested = 0;
         for (std::uint32_t slot : SlotOrder()) {
             const auto entryOpt = proc_.Read<std::uintptr_t>(*vtableOpt + 8ULL * slot, true);
             if (!entryOpt.has_value() || *entryOpt < jvm_.base || *entryOpt >= jvm_.base + jvm_.imageSize) continue;
+            ++slotsTested;
 
             std::uintptr_t foundPool = 0;
             std::uint32_t foundHolder = 0;
@@ -775,7 +777,17 @@ private:
                 return true;
             }
         }
-        outError = "No Klass virtual method yielded ConstantPool.";
+        char errBuf[192]{};
+        std::snprintf(
+            errBuf,
+            sizeof(errBuf),
+            "No Klass virtual method yielded ConstantPool (klass=0x%llX, vt=0x%llX, slots=%zu, tebs=%zu).",
+            static_cast<unsigned long long>(klass),
+            static_cast<unsigned long long>(*vtableOpt),
+            slotsTested,
+            emu_.TebCount()
+        );
+        outError = errBuf;
         return false;
     }
 

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -11,6 +12,13 @@
 #include <vector>
 
 namespace szd {
+
+class DmaBackend;
+
+enum class AccessMode {
+    LocalRpm,
+    DmaFpga
+};
 
 class UniqueHandle {
 public:
@@ -83,18 +91,38 @@ struct MemoryRegionInfo {
 };
 
 // Read-only external Windows process memory accessor with 4 KB page caching.
+// Supports both local ReadProcessMemory and remote universal MemProcFS/LeechCore DMA.
 class ProcessReader {
 public:
+    ProcessReader() noexcept;
+    ~ProcessReader();
+
+    ProcessReader(const ProcessReader&) = delete;
+    ProcessReader& operator=(const ProcessReader&) = delete;
+
+    bool EnableDmaMode(
+        std::string_view deviceArg,
+        std::string& outError,
+        bool verbose = false,
+        std::string_view memmapPath = {}
+    );
+    void DisableDmaMode() noexcept;
+    [[nodiscard]] AccessMode Mode() const noexcept { return mode_; }
+    [[nodiscard]] bool IsDmaMode() const noexcept { return mode_ == AccessMode::DmaFpga; }
+    [[nodiscard]] std::string DmaDeviceArg() const;
+    [[nodiscard]] std::string ModeLabel() const;
+
     bool AttachByName(std::string_view processName, std::string& outError);
     bool AttachAutoStalzone(std::string& outError);
     bool AttachByPid(std::uint32_t pid, std::string& outError);
     void Detach() noexcept;
 
-    [[nodiscard]] bool IsAttached() const noexcept { return process_.IsValid() && pid_ != 0; }
-    [[nodiscard]] std::uint32_t Pid() const noexcept { return pid_; }
-    [[nodiscard]] std::string ProcessPath() const { return processPath_; }
+    [[nodiscard]] bool IsAttached() const noexcept;
+    [[nodiscard]] std::uint32_t Pid() const noexcept;
+    [[nodiscard]] std::string ProcessPath() const;
 
     void ClearPageCache() noexcept { pageCache_.clear(); }
+    void PrefetchRange(std::uintptr_t va, std::size_t size) const;
 
     [[nodiscard]] bool ReadRaw(std::uintptr_t va, void* outBuf, std::size_t size) const;
     [[nodiscard]] bool ReadCached(std::uintptr_t va, void* outBuf, std::size_t size) const;
@@ -117,6 +145,8 @@ public:
     [[nodiscard]] std::string ComputeModuleFileSha256(const RemoteModuleInfo& mod) const;
 
 private:
+    AccessMode mode_ = AccessMode::LocalRpm;
+    std::unique_ptr<DmaBackend> dma_;
     UniqueHandle process_;
     std::uint32_t pid_ = 0;
     std::string processPath_;

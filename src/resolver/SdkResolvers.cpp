@@ -1223,7 +1223,15 @@ void ResolveCameraRotationStatic(StaticIndex& idx, StalzoneResolvedMap& map) {
                             };
                             addCands(idx.ImplementersOf(fc.cipherRef.owner));
                             addCands(idx.SubclassesRecursive(fc.cipherRef.owner));
-                            addCands(idx.ClassesReferencingClass(fc.cipherRef.owner));
+                            auto addUsersAndSubs = [&](const std::vector<std::uintptr_t>& users) {
+                                addCands(users);
+                                for (std::uintptr_t rva : users) {
+                                    const std::string rName = idx.Jvm().ReadKlassName(rva);
+                                    if (!rName.empty()) addCands(idx.SubclassesRecursive(rName));
+                                }
+                            };
+                            addUsersAndSubs(idx.ClassesReferencingClass(fc.cipherRef.owner));
+                            addUsersAndSubs(idx.ClassesWithString(fc.cipherRef.owner));
                             if (ifaceCls != nullptr && codecImpls.empty()) codecImpls.push_back(ifaceCls->klassVa);
 
                             const std::int32_t keyArg = chan.hasCipherKeyArg ? chan.cipherKeyArg : 0;

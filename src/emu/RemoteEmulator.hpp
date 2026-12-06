@@ -69,6 +69,7 @@ public:
     );
 
     [[nodiscard]] std::uintptr_t WorkingTeb() const noexcept { return workingTeb_; }
+    [[nodiscard]] std::size_t TebCount() const noexcept { return tebs_.size(); }
 
 private:
     bool EnsureMachine();

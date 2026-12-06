@@ -28,8 +28,10 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(unicorn)
 set(BUILD_SHARED_LIBS "${SZ_SAVED_BUILD_SHARED}")
 
-add_executable(sz_dumper
+set(SZ_DUMPER_SOURCES
     src/main.cpp
+    src/core/DmaBackend.hpp
+    src/core/DmaBackend.cpp
     src/core/ProcessReader.hpp
     src/core/ProcessReader.cpp
     src/emu/RemoteEmulator.hpp
@@ -46,7 +48,18 @@ add_executable(sz_dumper
     src/resolver/SdkResolvers.cpp
     src/resolver/SdkExporter.hpp
     src/resolver/SdkExporter.cpp
+    src/resources/ResourceIds.hpp
 )
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vmm.dll" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/leechcore.dll" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/FTD3XX.dll" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/FTD3XXWU.dll")
+    list(APPEND SZ_DUMPER_SOURCES src/resources/dma_runtime.rc)
+    message(STATUS "Embedding Universal MemProcFS/LeechCore DMA runtime DLLs into sz_dumper resources")
+endif()
+
+add_executable(sz_dumper ${SZ_DUMPER_SOURCES})
 
 target_include_directories(sz_dumper PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"

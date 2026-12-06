@@ -2164,13 +2164,17 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
             if (ch.hasCipher && !ch.floatProgram.valid && !ch.floatCandidatePrograms.empty() && ch.cipherFieldOffset != 0) {
                 if (const auto cOpt = rt_.ReadOopField(*hOpt, ch.cipherFieldOffset); cOpt.has_value() && *cOpt != 0) {
                     const std::uintptr_t ck = rt_.ReadObjectKlass(*cOpt);
-                    const auto* cCls = (ck != 0) ? rt_.FindClassByKlassVa(ck) : nullptr;
-                    if (cCls != nullptr) {
-                        for (const auto& [candCls, prog] : ch.floatCandidatePrograms) {
-                            if (candCls == cCls->internalName) {
-                                ch.floatProgram = prog;
-                                break;
+                    if (ck != 0) {
+                        for (std::uintptr_t sk : rt_.SuperChain(ck)) {
+                            const auto* cCls = rt_.FindClassByKlassVa(sk);
+                            if (cCls == nullptr) continue;
+                            for (const auto& [candCls, prog] : ch.floatCandidatePrograms) {
+                                if (candCls == cCls->internalName) {
+                                    ch.floatProgram = prog;
+                                    break;
+                                }
                             }
+                            if (ch.floatProgram.valid) break;
                         }
                     }
                 }

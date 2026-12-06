@@ -87,15 +87,20 @@ bool RemoteEmulator::OnUnmapped(uc_engine* uc, int, std::uint64_t addr, int size
     const std::uint64_t last = (addr + static_cast<std::uint64_t>(size) - 1ULL) & ~0xFFFULL;
     std::uint8_t pageBuf[4096]{};
     for (std::uint64_t pg = first;; pg += 0x1000ULL) {
-        if (!self->proc_.ReadPage(static_cast<std::uintptr_t>(pg), pageBuf)) {
-            return false;
+        std::uint8_t existingByte = 0;
+        if (uc_mem_read(uc, pg, &existingByte, 1) != UC_ERR_OK) {
+            if (!self->proc_.ReadPage(static_cast<std::uintptr_t>(pg), pageBuf)) {
+                return false;
+            }
+            const uc_err mapErr = uc_mem_map(uc, pg, 0x1000ULL, UC_PROT_ALL);
+            if (mapErr != UC_ERR_OK && mapErr != UC_ERR_MAP) {
+                return false;
+            }
+            if (mapErr == UC_ERR_OK) {
+                uc_mem_write(uc, pg, pageBuf, 0x1000ULL);
+                ++self->mappedPages_;
+            }
         }
-        if (uc_mem_map(uc, pg, 0x1000ULL, UC_PROT_ALL) != UC_ERR_OK) {
-            // May fail if overlapping; verify cleanly
-            return false;
-        }
-        uc_mem_write(uc, pg, pageBuf, 0x1000ULL);
-        ++self->mappedPages_;
         if (pg == last) {
             break;
         }
@@ -226,7 +231,15 @@ std::optional<std::uintptr_t> RemoteEmulator::EmulateUntil(
         }
     }
 
-    const std::size_t maxTebs = (std::min<std::size_t>)(tebs_.size(), 48);
+    if (tebs_.empty()) {
+        std::optional<std::uintptr_t> match;
+        if (RunAttempt(entry, rcx, 0, stop, maxInstructions, false, match)) {
+            return match;
+        }
+        return std::nullopt;
+    }
+
+    const std::size_t maxTebs = (std::min<std::size_t>)(tebs_.size(), 128);
     for (std::size_t i = 0; i < maxTebs; ++i) {
         const std::uintptr_t teb = tebs_[i];
         if (teb == workingTeb_) {
@@ -339,7 +352,10 @@ std::optional<std::uint64_t> RemoteEmulator::EmulateCall(
             return res;
         }
     }
-    const std::size_t maxTebs = (std::min<std::size_t>)(tebs_.size(), 32);
+    if (tebs_.empty()) {
+        return tryTeb(0);
+    }
+    const std::size_t maxTebs = (std::min<std::size_t>)(tebs_.size(), 64);
     for (std::size_t i = 0; i < maxTebs; ++i) {
         if (tebs_[i] == workingTeb_) continue;
         if (const auto res = tryTeb(tebs_[i]); res.has_value()) {

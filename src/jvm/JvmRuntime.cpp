@@ -1077,9 +1077,10 @@ const ConstantPoolData* JvmRuntime::ReadConstantPoolData(std::uintptr_t klassVa)
         }
     }
 
-    // Pass 3: Class entries (resolved Klass* or unresolved Symbol* or Utf8 index)
+    // Pass 3: Class entries (resolved Klass* plus unresolved CP index only if sharing resolved Class tag)
     const std::uintptr_t csLo = L_.classSpaceStart;
     const std::uintptr_t csHi = L_.classSpaceStart + (1ULL << 30);
+    std::unordered_set<std::uint8_t> knownClassTags;
     for (std::uint32_t i = 1; i < cpLen; ++i) {
         if (data.tags[i] == 0 || data.tags[i] == L_.cpUtf8Tag) continue;
         const std::uint64_t raw = data.slots[i];
@@ -1087,10 +1088,19 @@ const ConstantPoolData* JvmRuntime::ReadConstantPoolData(std::uintptr_t klassVa)
             std::string kn = ReadKlassName(static_cast<std::uintptr_t>(raw));
             if (!kn.empty()) {
                 data.classes.emplace(static_cast<std::uint16_t>(i), std::move(kn));
+                knownClassTags.insert(data.tags[i]);
             }
-        } else if (raw > 0 && raw < cpLen) {
-            if (const auto uit = data.utf8.find(static_cast<std::uint16_t>(raw)); uit != data.utf8.end()) {
-                data.classes.emplace(static_cast<std::uint16_t>(i), uit->second);
+        }
+    }
+    if (!knownClassTags.empty()) {
+        for (std::uint32_t i = 1; i < cpLen; ++i) {
+            const std::uint16_t idx16 = static_cast<std::uint16_t>(i);
+            if (data.classes.count(idx16) || !knownClassTags.count(data.tags[i])) continue;
+            const std::uint64_t raw = data.slots[i];
+            if (raw > 0 && raw < cpLen) {
+                if (const auto uit = data.utf8.find(static_cast<std::uint16_t>(raw)); uit != data.utf8.end()) {
+                    data.classes.emplace(idx16, uit->second);
+                }
             }
         }
     }
@@ -1151,15 +1161,15 @@ const ConstantPoolData* JvmRuntime::ReadConstantPoolData(std::uintptr_t klassVa)
         if (data.classes.count(idx16) || data.nameAndTypes.count(idx16) || data.memberRefs.count(idx16)) continue;
         const std::uint64_t raw = data.slots[i];
 
-        // Only 64-bit Symbol* pointers (non-zero upper 32 bits) represent unresolved ConstantPool String symbols;
-        // 32-bit CP Integer/Float slots have (raw >> 32) == 0 and would otherwise masquerade as low addresses.
         if ((raw >> 32) != 0 && raw < (1ULL << 47) && !(csLo != 0 && raw >= csLo && raw < csHi)) {
             if (auto sym = readSymRaw(raw); sym.has_value()) {
                 data.strings.emplace(idx16, *sym);
                 continue;
             }
         }
-        if ((raw >> 32) == 0) {
+        // Populate 32-bit int/float views whenever the slot isn't a Symbol*/Klass*/Class/NAT/MemberRef
+        // (even if 64-bit HotSpot left non-zero upper bits on a 32-bit ConstantPool::int_at_put write).
+        if (!(csLo != 0 && raw >= csLo && raw < csHi)) {
             const std::uint32_t u32 = static_cast<std::uint32_t>(raw & 0xFFFFFFFFULL);
             data.ints[idx16] = static_cast<std::int32_t>(u32);
             float fVal = 0.0f;

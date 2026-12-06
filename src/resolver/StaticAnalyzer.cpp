@@ -1010,8 +1010,7 @@ bool BytecodeDecoder::CompileCodecProgram(
         if (op == 0x00) continue;
 
         if ((op >= 0x02 && op <= 0x08) || op == 0x10 || op == 0x11 ||
-            ((op == 0x12 || op == 0x13) && ins.stringVal.empty() && ins.typeName.empty() &&
-             (ins.intVal != 0 || ins.floatVal == 0.0f) && ins.isNumericConst) ||
+            ((op == 0x12 || op == 0x13) && ins.stringVal.empty() && ins.typeName.empty() && ins.isNumericConst) ||
             ((op == 0x12 || op == 0x13) && ins.stringVal.empty() && ins.typeName.empty() && !ins.isNumericConst && ins.intVal != 0)) {
             stack.push_back(Frag{ CodecInsn{ CodecOp::IConst, static_cast<std::int64_t>(ins.intVal) } });
             continue;
