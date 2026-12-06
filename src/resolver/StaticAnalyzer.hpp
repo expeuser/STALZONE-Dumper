@@ -86,6 +86,13 @@ public:
         std::vector<CodecAluStep>& outSteps
     );
 
+    // Decodes straight-line 32-bit float cipher (floatToRawIntBits + int keyArg -> intBitsToFloat).
+    [[nodiscard]] static bool ExtractFloatCipherSteps(
+        const std::vector<DecodedInsn>& insns,
+        std::int32_t keyArg2,
+        std::vector<CodecAluStep>& outSteps
+    );
+
 private:
     struct OpEntry {
         std::uint8_t width = 0;
@@ -152,6 +159,8 @@ public:
         CpMemberRef fieldRef;
         CpMemberRef cipherRef;
         bool hasCipher = false;
+        std::int32_t switchKey = 0;
+        bool hasSwitchKey = false;
     };
     [[nodiscard]] HolderDispatchHit TraceHolderDispatchField(
         std::uintptr_t implKlassVa,

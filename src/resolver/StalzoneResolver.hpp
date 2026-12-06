@@ -105,9 +105,12 @@ struct CoordAxisCodec {
     std::uint32_t keySalt = 0;
     std::vector<AluOp> decodeOps;
     double sampleValue = 0.0;
+    bool usesPositionKey = false;
+    std::uint32_t positionKeyOff = 0;
 };
 
 struct WorldContainerDetail {
+    std::string role = "other"; // "players", "entities", or "other"
     std::string worldFieldName;
     std::uint32_t worldFieldOff = 0;
     std::string containerClass;
@@ -128,6 +131,8 @@ struct RotChannelInfo {
     std::uint32_t innerFieldOffset = 0;
     bool hasCipher = false;
     std::uintptr_t getterCompiledEntry = 0;
+    bool floatCodecVerified = false;
+    std::vector<AluOp> floatDecodeOps;
 };
 
 struct LivingTelemetryInfo {
@@ -148,6 +153,8 @@ struct LivingTelemetryInfo {
     std::uint32_t boxedFloatValueOff = 0;
     ResolvedFieldRef healthFallbackFloatField;
     ResolvedFieldRef playerNameField;
+    bool playerNameViaHolder = false;
+    std::uint32_t playerNameHolderOff = 0;
     std::string localPlayerNameStr;
     ResolvedFieldRef entityConstTagField;
 };
@@ -224,6 +231,7 @@ struct StalzoneResolvedMap {
     CoordAxisCodec coordPrevX;
     CoordAxisCodec coordPrevY;
     CoordAxisCodec coordPrevZ;
+    ResolvedFieldRef positionKeyField;
     LivingTelemetryInfo telemetry;
 
     // Unified Static + Runtime + Multi-Variant SDK Registries

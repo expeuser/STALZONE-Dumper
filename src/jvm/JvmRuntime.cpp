@@ -1151,7 +1151,9 @@ const ConstantPoolData* JvmRuntime::ReadConstantPoolData(std::uintptr_t klassVa)
         if (data.classes.count(idx16) || data.nameAndTypes.count(idx16) || data.memberRefs.count(idx16)) continue;
         const std::uint64_t raw = data.slots[i];
 
-        if (raw >= (1ULL << 20) && raw < (1ULL << 47) && !(csLo != 0 && raw >= csLo && raw < csHi)) {
+        // Only 64-bit Symbol* pointers (non-zero upper 32 bits) represent unresolved ConstantPool String symbols;
+        // 32-bit CP Integer/Float slots have (raw >> 32) == 0 and would otherwise masquerade as low addresses.
+        if ((raw >> 32) != 0 && raw < (1ULL << 47) && !(csLo != 0 && raw >= csLo && raw < csHi)) {
             if (auto sym = readSymRaw(raw); sym.has_value()) {
                 data.strings.emplace(idx16, *sym);
                 continue;

@@ -324,6 +324,25 @@ struct AluPipelineCandidate {
     return true;
 }
 
+[[nodiscard]] bool DecodeFloatBitsWithOps(std::uint32_t rawBits, const std::vector<AluOp>& ops, float& outVal) noexcept {
+    std::uint32_t v = rawBits;
+    for (const auto& op : ops) {
+        const std::uint32_t imm = static_cast<std::uint32_t>(op.imm & 0xFFFFFFFFULL);
+        switch (op.kind) {
+            case AluOp::Kind::AddImm: v += imm; break;
+            case AluOp::Kind::SubImm: v -= imm; break;
+            case AluOp::Kind::XorImm: v ^= imm; break;
+            case AluOp::Kind::RolImm: v = std::rotl(v, static_cast<int>(imm & 31U)); break;
+            case AluOp::Kind::RorImm: v = std::rotr(v, static_cast<int>(imm & 31U)); break;
+        }
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &v, sizeof(float));
+    if (!std::isfinite(f)) return false;
+    outVal = f;
+    return true;
+}
+
 // Reorders raw field list offsets according to colMajorOrder [m00, m01, ..., m33]
 [[nodiscard]] std::string ClassifyMatrixRole(const std::array<float, 16>& m) noexcept {
     const float diagSum = m[0] + m[5] + m[10] + m[15];
@@ -1307,6 +1326,35 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
         }
     }
 
+    auto populateStaticMatricesFromClass = [&](std::uintptr_t matKlassVa) {
+        if (matKlassVa == 0 || !outMap.matrix4fColMajorOk) return;
+        const auto* matCls = rt_.FindClassByKlassVa(matKlassVa);
+        if (matCls == nullptr) return;
+        const std::string matDesc = "L" + matCls->internalName + ";";
+        outMap.staticMatrices.clear();
+        for (const LoadedClass* cls : gameClasses) {
+            const std::uintptr_t mirror = rt_.ReadMirrorVa(cls->klassVa);
+            if (mirror == 0) continue;
+            for (const auto& f : rt_.ReadDeclaredFields(cls->klassVa)) {
+                if (!f.IsStatic() || f.descriptor != matDesc) continue;
+                const auto matObj = rt_.ReadOopField(mirror, f.offset);
+                if (!matObj.has_value() || *matObj == 0) continue;
+                MatrixCandidate mc{};
+                mc.ownerClass = cls->internalName;
+                mc.fieldName = f.name;
+                mc.fieldOwnerMirrorVa = mirror;
+                mc.staticFieldOff = f.offset;
+                mc.matrixKlassVa = matKlassVa;
+                mc.columnMajorResolved = true;
+                mc.floatFieldOffsets = outMap.matrix4fColMajorOffsets;
+                if (!ReadMatrix4fByOffsets(*matObj, mc.floatFieldOffsets, mc.liveValues)) continue;
+                mc.role = ClassifyMatrixRole(mc.liveValues);
+                if (!LooksLikeInterestingMatrix(mc.liveValues)) continue;
+                outMap.staticMatrices.push_back(std::move(mc));
+            }
+        }
+    };
+
     // Populate staticMatrices using canonical column-major order when solved, else raw field order fallback
     for (const auto& rm : rawMats) {
         MatrixCandidate mc{};
@@ -1393,6 +1441,10 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
         }
 
         outMap.worldContainerDetails.clear();
+        std::uint32_t knownPlayersOff = 0;
+        if (const auto pit = outMap.sdkFields.find("World.players"); pit != outMap.sdkFields.end() && !pit->second.viaHolder) {
+            knownPlayersOff = pit->second.offset;
+        }
         for (const auto& wf : outMap.worldListFields) {
             const auto colVaOpt = rt_.ReadOopField(wObj, wf.offset);
             if (!colVaOpt.has_value() || *colVaOpt == 0) continue;
@@ -1421,8 +1473,47 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
                     }
                 }
             }
-            wcd.liveCount = rt_.ReadListObjects(*colVaOpt, 4096).size();
+            const auto liveElems = rt_.ReadListObjects(*colVaOpt, 4096);
+            wcd.liveCount = liveElems.size();
+            bool hasEnt = false, hasPlr = false;
+            for (std::size_t ei = 0; ei < liveElems.size() && ei < 64; ++ei) {
+                const std::uintptr_t ek = rt_.ReadObjectKlass(liveElems[ei]);
+                if (ek == 0) continue;
+                if (outMap.entityKlass != 0 && rt_.IsSubclassOf(ek, outMap.entityKlass)) hasEnt = true;
+                if (playerRoot != 0 && rt_.IsSubclassOf(ek, playerRoot)) hasPlr = true;
+            }
+            if ((knownPlayersOff != 0 && wcd.worldFieldOff == knownPlayersOff) || hasPlr) {
+                wcd.role = "players";
+            } else if (hasEnt || wcd.liveCount > 0) {
+                wcd.role = "entities";
+            } else {
+                wcd.role = "other";
+            }
             outMap.worldContainerDetails.push_back(std::move(wcd));
+        }
+        auto roleRank = [](const WorldContainerDetail& d) -> int {
+            if (d.role == "entities" && d.liveCount > 0) return 0;
+            if (d.role == "players" && d.liveCount > 0) return 1;
+            if (d.liveCount > 0) return 2;
+            if (d.role == "players") return 3;
+            return 4;
+        };
+        std::stable_sort(outMap.worldContainerDetails.begin(), outMap.worldContainerDetails.end(),
+                         [&](const WorldContainerDetail& a, const WorldContainerDetail& b) {
+            return roleRank(a) < roleRank(b);
+        });
+        if (!outMap.worldContainerDetails.empty()) {
+            std::vector<ResolvedFieldRef> ordered;
+            ordered.reserve(outMap.worldContainerDetails.size());
+            for (const auto& d : outMap.worldContainerDetails) {
+                for (const auto& wf : outMap.worldListFields) {
+                    if (wf.offset == d.worldFieldOff) {
+                        ordered.push_back(wf);
+                        break;
+                    }
+                }
+            }
+            if (!ordered.empty()) outMap.worldListFields = std::move(ordered);
         }
     };
     if (outMap.worldObj != 0) {
@@ -1737,27 +1828,53 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
                 }
             }
         }
+        auto isSaneIgn = [&](const std::string& s) {
+            if (s.size() < 2 || s.size() > 64) return false;
+            if (s.find('/') != std::string::npos || s.find('\\') != std::string::npos) return false;
+            const std::string tagStr = rt_.ReadJavaString(outMap.telemetry.entityConstTagField.sampleValue).value_or("");
+            if (!tagStr.empty() && s == tagStr) return false;
+            for (unsigned char c : s) {
+                if (c < 0x20 || c == 0x7F) return false;
+            }
+            return true;
+        };
         for (std::uintptr_t kva : rt_.SuperChain(outMap.localPlayerKlass)) {
             if (kva == outMap.livingEntityKlass || kva == outMap.livingBaseKlass || kva == outMap.entityKlass) break;
             const auto* lc = rt_.FindClassByKlassVa(kva);
             if (lc == nullptr || IsJdkLibraryClass(lc->internalName)) continue;
-            for (const auto& pf : rt_.ReadDeclaredFields(kva)) {
+            const auto pFields = rt_.ReadDeclaredFields(kva);
+            for (const auto& pf : pFields) {
                 if (pf.IsStatic() || pf.descriptor != "Ljava/lang/String;") continue;
                 const auto sv = rt_.ReadOopField(outMap.localPlayerObj, pf.offset);
                 if (!sv.has_value() || *sv == 0) continue;
-                const auto sOpt = rt_.ReadJavaString(*sv);
-                if (!sOpt.has_value() || sOpt->size() < 2 || sOpt->size() > 64) continue;
-                if (sOpt->find('/') != std::string::npos || sOpt->find('\\') != std::string::npos) continue;
-                if (*sOpt == rt_.ReadJavaString(outMap.telemetry.entityConstTagField.sampleValue).value_or("")) continue;
-                bool allPrint = true;
-                for (unsigned char c : *sOpt) {
-                    if (c < 0x20 || c == 0x7F) { allPrint = false; break; }
-                }
-                if (allPrint) {
+                if (const auto sOpt = rt_.ReadJavaString(*sv); sOpt.has_value() && isSaneIgn(*sOpt)) {
                     outMap.telemetry.playerNameField = ResolvedFieldRef{ pf.name, pf.descriptor, pf.offset, false, *sv };
                     outMap.telemetry.localPlayerNameStr = *sOpt;
                     break;
                 }
+            }
+            if (!outMap.telemetry.localPlayerNameStr.empty()) break;
+            // 1-hop holder fallback on EntityPlayer hierarchy (matches holder-moved profile/name fields)
+            for (const auto& hf : pFields) {
+                if (hf.IsStatic() || hf.descriptor.size() < 3 || hf.descriptor.front() != 'L') continue;
+                const auto hObj = rt_.ReadOopField(outMap.localPlayerObj, hf.offset);
+                if (!hObj.has_value() || *hObj == 0) continue;
+                const std::uintptr_t hk = rt_.ReadObjectKlass(*hObj);
+                const auto* hCls = (hk != 0) ? rt_.FindClassByKlassVa(hk) : nullptr;
+                if (hCls == nullptr || IsJdkLibraryClass(hCls->internalName)) continue;
+                for (const auto& inf : rt_.ReadDeclaredFields(hk)) {
+                    if (inf.IsStatic() || inf.descriptor != "Ljava/lang/String;") continue;
+                    const auto sv = rt_.ReadOopField(*hObj, inf.offset);
+                    if (!sv.has_value() || *sv == 0) continue;
+                    if (const auto sOpt = rt_.ReadJavaString(*sv); sOpt.has_value() && isSaneIgn(*sOpt)) {
+                        outMap.telemetry.playerNameField = ResolvedFieldRef{ inf.name, inf.descriptor, inf.offset, false, *sv };
+                        outMap.telemetry.playerNameViaHolder = true;
+                        outMap.telemetry.playerNameHolderOff = hf.offset;
+                        outMap.telemetry.localPlayerNameStr = *sOpt;
+                        break;
+                    }
+                }
+                if (!outMap.telemetry.localPlayerNameStr.empty()) break;
             }
             if (!outMap.telemetry.localPlayerNameStr.empty()) break;
         }
@@ -1924,7 +2041,7 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
         SdkResolvers::RunAll(rt_, sidx, outMap, verbose);
     }
 
-    // 10. Post-static runtime bridge: resolve live World / container breakdown when held behind randomized holder chains
+    // 10. Post-static runtime bridge: World containers, Matrix4f ColMajor re-sync, Player.name holder, Coords & Float codecs
     if (outMap.worldObj == 0 && outMap.mcInstanceObj != 0) {
         if (const auto wit = outMap.sdkFields.find("Minecraft.world"); wit != outMap.sdkFields.end()) {
             const auto& wf = wit->second;
@@ -1952,8 +2069,90 @@ bool StalzoneResolver::ResolveAll(StalzoneResolvedMap& outMap, bool verbose) {
             }
         }
     }
-    if (outMap.worldObj != 0 && outMap.worldContainerDetails.empty()) {
+    if (outMap.worldObj != 0) {
+        // Always refresh role tags & ordering after static World.players is known
         populateWorldContainers(outMap.worldObj, rt_.ReadObjectKlass(outMap.worldObj));
+    }
+
+    // Re-sync staticMatrices when static ResolveMatricesStatic completed Matrix4f ColMajor after Step 5 fell back to Unordered
+    if (outMap.matrix4fKlass != 0 && outMap.matrix4fColMajorOk) {
+        bool hasUnordered = outMap.staticMatrices.empty();
+        for (const auto& m : outMap.staticMatrices) {
+            if (!m.columnMajorResolved || m.role == "Unordered") {
+                hasUnordered = true;
+                break;
+            }
+        }
+        if (hasUnordered) {
+            populateStaticMatricesFromClass(outMap.matrix4fKlass);
+        }
+    }
+
+    // Re-sync EntityPlayer.name from static EntityPlayer.name field/holder if live heuristic missed or grabbed dummy tag
+    if (outMap.localPlayerObj != 0) {
+        if (const auto nit = outMap.sdkFields.find("EntityPlayer.name"); nit != outMap.sdkFields.end()) {
+            const auto& nf = nit->second;
+            std::optional<std::uintptr_t> strOop;
+            if (!nf.viaHolder && nf.offset != 0) {
+                strOop = rt_.ReadOopField(outMap.localPlayerObj, nf.offset);
+            } else if (nf.viaHolder && nf.holderFieldOffset != 0 && nf.innerFieldOffset != 0) {
+                if (const auto hOpt = rt_.ReadOopField(outMap.localPlayerObj, nf.holderFieldOffset); hOpt.has_value() && *hOpt != 0) {
+                    strOop = rt_.ReadOopField(*hOpt, nf.innerFieldOffset);
+                }
+            }
+            if (strOop.has_value() && *strOop != 0) {
+                if (const auto sOpt = rt_.ReadJavaString(*strOop); sOpt.has_value() && !sOpt->empty()) {
+                    const std::string tagStr = rt_.ReadJavaString(outMap.telemetry.entityConstTagField.sampleValue).value_or("");
+                    if (tagStr.empty() || *sOpt != tagStr) {
+                        outMap.telemetry.playerNameField = ResolvedFieldRef{
+                            nf.viaHolder ? nf.innerFieldName : nf.name, "Ljava/lang/String;",
+                            nf.viaHolder ? nf.innerFieldOffset : nf.offset, false, *strOop
+                        };
+                        outMap.telemetry.playerNameViaHolder = nf.viaHolder;
+                        outMap.telemetry.playerNameHolderOff = nf.holderFieldOffset;
+                        outMap.telemetry.localPlayerNameStr = *sOpt;
+                    }
+                }
+            }
+        }
+
+        // Refresh live sampleValue for any statically recovered coord axis (e.g. non-JITted posZ)
+        for (CoordAxisCodec* cc : { &outMap.coordX, &outMap.coordY, &outMap.coordZ }) {
+            if (cc->valid && std::fabs(cc->sampleValue) < 1e-6) {
+                double val = 0.0;
+                if (DecodeAxisValue(outMap.localPlayerObj, *cc, val)) {
+                    cc->sampleValue = val;
+                }
+            }
+        }
+
+        // Cross-check extracted 32-bit float rotation codecs against JITted getter output when compiled
+        auto verifyRotCodec = [&](RotChannelInfo& ch) {
+            if (!ch.viaHolder || ch.floatDecodeOps.empty() || ch.holderFieldOffset == 0 || ch.innerFieldOffset == 0) return;
+            const auto hOpt = rt_.ReadOopField(outMap.localPlayerObj, ch.holderFieldOffset);
+            if (!hOpt.has_value() || *hOpt == 0) return;
+            const auto rawU32 = rt_.Proc().Read<std::uint32_t>(*hOpt + ch.innerFieldOffset, false);
+            if (!rawU32.has_value()) return;
+            float decF = 0.0f;
+            if (!DecodeFloatBitsWithOps(*rawU32, ch.floatDecodeOps, decF)) return;
+            if (ch.getterCompiledEntry != 0) {
+                std::uint64_t rax = 0, xmm0 = 0;
+                if (rt_.Emu().EmulateJitMethod(ch.getterCompiledEntry, outMap.localPlayerObj, 0, 0, 0, 0, rax, xmm0, nullptr, 3000)) {
+                    const std::uint32_t jBits = static_cast<std::uint32_t>(xmm0 & 0xFFFFFFFFULL);
+                    float jitF = 0.0f;
+                    std::memcpy(&jitF, &jBits, sizeof(float));
+                    if (std::isfinite(jitF) && std::fabs(decF - jitF) < 1e-2f) {
+                        ch.floatCodecVerified = true;
+                    }
+                }
+            } else if (std::fabs(decF) <= 3600.0f) {
+                ch.floatCodecVerified = true;
+            }
+        };
+        verifyRotCodec(outMap.telemetry.yawChan);
+        verifyRotCodec(outMap.telemetry.prevYawChan);
+        verifyRotCodec(outMap.telemetry.pitchChan);
+        verifyRotCodec(outMap.telemetry.prevPitchChan);
     }
 
     return outMap.minecraftKlass != 0 || outMap.entityKlass != 0 ||
@@ -1997,12 +2196,32 @@ bool StalzoneResolver::DecodeAxisValue(
     const CoordAxisCodec& codec,
     double& outVal
 ) const {
-    if (entityObjVa == 0 || !codec.valid || codec.getterMethodEntry == 0) return false;
-    std::uint64_t rax = 0, xmm0 = 0;
-    if (!rt_.Emu().EmulateJitMethod(codec.getterMethodEntry, entityObjVa, 0, 0, 0, 0, rax, xmm0, nullptr, 3000)) {
-        return false;
+    if (entityObjVa == 0 || !codec.valid) return false;
+    if (codec.getterMethodEntry != 0) {
+        std::uint64_t rax = 0, xmm0 = 0;
+        if (rt_.Emu().EmulateJitMethod(codec.getterMethodEntry, entityObjVa, 0, 0, 0, 0, rax, xmm0, nullptr, 3000)) {
+            if (DecodeBitsToWorldDouble(xmm0, codec.decodeOps, outVal)) return true;
+        }
     }
-    return DecodeBitsToWorldDouble(xmm0, codec.decodeOps, outVal);
+    if (codec.entityFieldOff != 0 && !codec.decodeOps.empty()) {
+        std::uintptr_t targetObj = entityObjVa;
+        std::uint32_t targetOff = codec.entityFieldOff;
+        if (codec.viaHolder) {
+            const auto hOpt = rt_.ReadOopField(entityObjVa, codec.entityFieldOff);
+            if (!hOpt.has_value() || *hOpt == 0 || codec.holderInnerOff == 0) return false;
+            targetObj = *hOpt;
+            targetOff = codec.holderInnerOff;
+        }
+        const auto rawBitsOpt = rt_.Proc().Read<std::uint64_t>(targetObj + targetOff, false);
+        if (!rawBitsOpt.has_value()) return false;
+        std::uint64_t rawBits = *rawBitsOpt;
+        if (codec.usesPositionKey && codec.positionKeyOff != 0) {
+            const auto keyOpt = rt_.Proc().Read<std::uint64_t>(entityObjVa + codec.positionKeyOff, false);
+            if (keyOpt.has_value()) rawBits ^= *keyOpt;
+        }
+        return DecodeBitsToWorldDouble(rawBits, codec.decodeOps, outVal);
+    }
+    return false;
 }
 
 bool StalzoneResolver::DecodeEntityPosition(
@@ -2048,8 +2267,16 @@ std::string StalzoneResolver::ReadEntityDisplayName(
     const std::uintptr_t ek = rt_.ReadObjectKlass(entityObjVa);
     if (ek == 0) return {};
     if (map.entityPlayerKlass != 0 && rt_.IsSubclassOf(ek, map.entityPlayerKlass) && map.telemetry.playerNameField.offset != 0) {
-        if (const auto so = rt_.ReadOopField(entityObjVa, map.telemetry.playerNameField.offset); so.has_value() && *so != 0) {
-            if (auto s = rt_.ReadJavaString(*so); s.has_value() && !s->empty()) return *s;
+        if (map.telemetry.playerNameViaHolder && map.telemetry.playerNameHolderOff != 0) {
+            if (const auto hOpt = rt_.ReadOopField(entityObjVa, map.telemetry.playerNameHolderOff); hOpt.has_value() && *hOpt != 0) {
+                if (const auto so = rt_.ReadOopField(*hOpt, map.telemetry.playerNameField.offset); so.has_value() && *so != 0) {
+                    if (auto s = rt_.ReadJavaString(*so); s.has_value() && !s->empty()) return *s;
+                }
+            }
+        } else {
+            if (const auto so = rt_.ReadOopField(entityObjVa, map.telemetry.playerNameField.offset); so.has_value() && *so != 0) {
+                if (auto s = rt_.ReadJavaString(*so); s.has_value() && !s->empty()) return *s;
+            }
         }
     }
     // Check subclass-declared non-dummy String fields (skip constant Entity tag like "XisWUCBXjDrHhT")
@@ -2090,12 +2317,21 @@ bool StalzoneResolver::ReadEntityRotation(
                 return true;
             }
         }
-        if (ch.viaHolder && !ch.hasCipher && ch.holderFieldOffset != 0 && ch.innerFieldOffset != 0) {
+        if (ch.viaHolder && ch.holderFieldOffset != 0 && ch.innerFieldOffset != 0) {
             if (const auto hOpt = rt_.ReadOopField(entityObjVa, ch.holderFieldOffset); hOpt.has_value() && *hOpt != 0) {
-                const auto v = rt_.ReadFloatField(*hOpt, ch.innerFieldOffset);
-                if (v.has_value() && std::isfinite(*v)) {
-                    outVal = *v;
-                    return true;
+                if (!ch.hasCipher) {
+                    const auto v = rt_.ReadFloatField(*hOpt, ch.innerFieldOffset);
+                    if (v.has_value() && std::isfinite(*v)) {
+                        outVal = *v;
+                        return true;
+                    }
+                } else if (ch.floatCodecVerified && !ch.floatDecodeOps.empty()) {
+                    const auto rawU32 = rt_.Proc().Read<std::uint32_t>(*hOpt + ch.innerFieldOffset, false);
+                    float f = 0.0f;
+                    if (rawU32.has_value() && DecodeFloatBitsWithOps(*rawU32, ch.floatDecodeOps, f)) {
+                        outVal = f;
+                        return true;
+                    }
                 }
             }
         }
@@ -2147,8 +2383,15 @@ void StalzoneResolver::PrintSummary(const StalzoneResolvedMap& map) const {
             ? ReadEntityDisplayName(map.localPlayerObj, map)
             : map.telemetry.localPlayerNameStr;
         if (!lname.empty()) {
-            std::printf("    Player.name   : %s (+0x%X) = \"%s\"\n",
-                map.telemetry.playerNameField.name.c_str(), map.telemetry.playerNameField.offset, lname.c_str());
+            if (map.telemetry.playerNameViaHolder) {
+                std::printf("    Player.name   : %s (+0x%X->+0x%X) = \"%s\"\n",
+                    map.telemetry.playerNameField.name.c_str(),
+                    map.telemetry.playerNameHolderOff, map.telemetry.playerNameField.offset,
+                    lname.c_str());
+            } else {
+                std::printf("    Player.name   : %s (+0x%X) = \"%s\"\n",
+                    map.telemetry.playerNameField.name.c_str(), map.telemetry.playerNameField.offset, lname.c_str());
+            }
         }
         if (DecodeEntityPosition(map.localPlayerObj, map, lx, ly, lz)) {
             std::printf("    Live Pos      : X=%.3f  Y=%.3f  Z=%.3f\n", lx, ly, lz);
@@ -2221,8 +2464,8 @@ void StalzoneResolver::PrintSummary(const StalzoneResolvedMap& map) const {
         static_cast<unsigned long long>(map.worldClientKlass),
         static_cast<unsigned long long>(map.worldObj));
     for (const auto& wc : map.worldContainerDetails) {
-        std::printf("    World.%-7s +0x%X -> %s [arr=+0x%X(len=%u), size=+0x%X(live=%zu), keys=+0x%X]\n",
-            wc.worldFieldName.c_str(), wc.worldFieldOff, wc.containerClass.c_str(),
+        std::printf("    World.%-7s +0x%X [%s] -> %s [arr=+0x%X(len=%u), size=+0x%X(live=%zu), keys=+0x%X]\n",
+            wc.worldFieldName.c_str(), wc.worldFieldOff, wc.role.c_str(), wc.containerClass.c_str(),
             wc.arrayFieldOff, wc.arrayLength, wc.sizeFieldOff, wc.liveCount, wc.keyArrayFieldOff);
     }
     std::printf("  Matrix4f        : %s (Klass=0x%llX | colMajor=%s | active matrices=%zu)\n",

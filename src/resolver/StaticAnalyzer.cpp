@@ -732,6 +732,142 @@ bool BytecodeDecoder::ExtractCoordCodecSteps(
     return flatten(stack.front());
 }
 
+bool BytecodeDecoder::ExtractFloatCipherSteps(
+    const std::vector<DecodedInsn>& insns,
+    std::int32_t keyArg2,
+    std::vector<CodecAluStep>& outSteps
+) {
+    outSteps.clear();
+    std::size_t startIdx = insns.size();
+    std::size_t endIdx = insns.size();
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+        if (insns[i].stdOp == 0xB8 && insns[i].memberRef.owner == "java/lang/Float" &&
+            insns[i].memberRef.name == "floatToRawIntBits" && startIdx == insns.size()) {
+            startIdx = i;
+        } else if (insns[i].stdOp == 0xB8 && insns[i].memberRef.owner == "java/lang/Float" &&
+                   insns[i].memberRef.name == "intBitsToFloat" && startIdx < insns.size()) {
+            endIdx = i;
+            break;
+        }
+    }
+    if (startIdx >= endIdx || endIdx >= insns.size()) return false;
+
+    enum class ExprKind { Val, Const, Add, Sub, Xor, Shl, LShr, Neg, Ror };
+    struct Expr {
+        ExprKind kind = ExprKind::Val;
+        std::uint32_t imm = 0;
+        int lhs = -1;
+        int rhs = -1;
+    };
+    std::vector<Expr> arena;
+    auto mkVal = [&]() { arena.push_back(Expr{ ExprKind::Val, 0, -1, -1 }); return static_cast<int>(arena.size() - 1); };
+    auto mkConst = [&](std::uint32_t v) { arena.push_back(Expr{ ExprKind::Const, v, -1, -1 }); return static_cast<int>(arena.size() - 1); };
+    auto mkBin = [&](ExprKind k, int a, int b) { arena.push_back(Expr{ k, 0, a, b }); return static_cast<int>(arena.size() - 1); };
+
+    std::vector<int> stack{ mkVal() };
+    std::unordered_map<std::int32_t, int> locals;
+    locals[2] = mkConst(static_cast<std::uint32_t>(keyArg2));
+
+    for (std::size_t i = startIdx + 1; i < endIdx; ++i) {
+        const auto& ins = insns[i];
+        const std::uint8_t op = ins.stdOp;
+        if (op == 0x10 || op == 0x11 || (op >= 0x02 && op <= 0x08) ||
+            ((op == 0x12 || op == 0x13) && ins.stringVal.empty() && ins.typeName.empty())) {
+            stack.push_back(mkConst(static_cast<std::uint32_t>(ins.intVal)));
+        } else if (ins.isLocalLoad) {
+            const auto lit = locals.find(ins.intVal);
+            if (lit == locals.end()) return false;
+            stack.push_back(lit->second);
+        } else if (ins.isLocalStore) {
+            if (stack.empty()) return false;
+            locals[ins.intVal] = stack.back();
+            stack.pop_back();
+        } else if (op == 0x59) {
+            if (stack.empty()) return false;
+            stack.push_back(stack.back());
+        } else if (op == 0x57) {
+            if (stack.empty()) return false;
+            stack.pop_back();
+        } else if (op == 0x74) { // ineg
+            if (stack.empty()) return false;
+            const int a = stack.back();
+            stack.pop_back();
+            if (arena[a].kind == ExprKind::Const) {
+                stack.push_back(mkConst(0U - arena[a].imm));
+            } else {
+                stack.push_back(mkBin(ExprKind::Neg, a, -1));
+            }
+        } else if (op == 0x60 || op == 0x64 || op == 0x82 || op == 0x78 || op == 0x7C || op == 0x80 || op == 0x7E) {
+            if (stack.size() < 2) return false;
+            const int b = stack.back(); stack.pop_back();
+            const int a = stack.back(); stack.pop_back();
+            if (arena[a].kind == ExprKind::Const && arena[b].kind == ExprKind::Const) {
+                std::uint32_t r = 0;
+                if (op == 0x60) r = arena[a].imm + arena[b].imm;
+                else if (op == 0x64) r = arena[a].imm - arena[b].imm;
+                else if (op == 0x82) r = arena[a].imm ^ arena[b].imm;
+                else if (op == 0x78) r = arena[a].imm << (arena[b].imm & 31U);
+                else if (op == 0x7C) r = arena[a].imm >> (arena[b].imm & 31U);
+                else if (op == 0x80) r = arena[a].imm | arena[b].imm;
+                else r = arena[a].imm & arena[b].imm;
+                stack.push_back(mkConst(r));
+            } else if (op == 0x80 &&
+                       ((arena[a].kind == ExprKind::Shl && arena[b].kind == ExprKind::LShr) ||
+                        (arena[a].kind == ExprKind::LShr && arena[b].kind == ExprKind::Shl))) {
+                const auto& shl = (arena[a].kind == ExprKind::Shl) ? arena[a] : arena[b];
+                const auto& shr = (arena[a].kind == ExprKind::LShr) ? arena[a] : arena[b];
+                if (arena[shl.rhs].kind != ExprKind::Const || arena[shr.rhs].kind != ExprKind::Const) return false;
+                if (shl.lhs != shr.lhs) return false;
+                const std::uint32_t lAmt = arena[shl.rhs].imm & 31U;
+                const std::uint32_t rAmt = arena[shr.rhs].imm & 31U;
+                if (((lAmt + rAmt) & 31U) != 0U) return false;
+                arena.push_back(Expr{ ExprKind::Ror, rAmt, shr.lhs, -1 });
+                stack.push_back(static_cast<int>(arena.size() - 1));
+            } else {
+                const ExprKind ek = (op == 0x60) ? ExprKind::Add :
+                                    (op == 0x64) ? ExprKind::Sub :
+                                    (op == 0x82) ? ExprKind::Xor :
+                                    (op == 0x78) ? ExprKind::Shl : ExprKind::LShr;
+                stack.push_back(mkBin(ek, a, b));
+            }
+        } else {
+            return false;
+        }
+    }
+
+    if (stack.size() != 1) return false;
+    std::vector<CodecAluStep> flat;
+    std::function<bool(int)> flatten = [&](int idx) -> bool {
+        const Expr e = arena[idx];
+        if (e.kind == ExprKind::Val) return true;
+        if (e.kind == ExprKind::Ror) {
+            if (!flatten(e.lhs)) return false;
+            if ((e.imm & 31U) != 0U) flat.push_back(CodecAluStep{ CodecAluStep::Kind::Ror, 0, e.imm & 31U });
+            return true;
+        }
+        if (e.kind == ExprKind::Xor || e.kind == ExprKind::Add) {
+            int varChild = -1;
+            std::uint32_t c = 0;
+            if (arena[e.rhs].kind == ExprKind::Const) { varChild = e.lhs; c = arena[e.rhs].imm; }
+            else if (arena[e.lhs].kind == ExprKind::Const) { varChild = e.rhs; c = arena[e.lhs].imm; }
+            else return false;
+            if (!flatten(varChild)) return false;
+            flat.push_back(CodecAluStep{ e.kind == ExprKind::Add ? CodecAluStep::Kind::Add : CodecAluStep::Kind::Xor, c, 0 });
+            return true;
+        }
+        if (e.kind == ExprKind::Sub) {
+            if (arena[e.rhs].kind != ExprKind::Const) return false;
+            if (!flatten(e.lhs)) return false;
+            flat.push_back(CodecAluStep{ CodecAluStep::Kind::Sub, arena[e.rhs].imm, 0 });
+            return true;
+        }
+        return false;
+    };
+    if (!flatten(stack[0])) return false;
+    outSteps = std::move(flat);
+    return !outSteps.empty();
+}
+
 StaticIndex::StaticIndex(JvmRuntime& jvm, BytecodeDecoder& decoder) noexcept
     : jvm_(jvm), decoder_(decoder) {}
 
@@ -1041,6 +1177,8 @@ StaticIndex::HolderDispatchHit StaticIndex::TraceHolderDispatchField(
     };
 
     std::size_t ip = 0;
+    std::int32_t takenSwitchKey = 0;
+    bool hasTakenSwitch = false;
     for (int step = 0; step < 2048 && ip < insns.size(); ++step) {
         const DecodedInsn& ins = insns[ip];
         const std::uint8_t op = ins.stdOp;
@@ -1251,6 +1389,8 @@ StaticIndex::HolderDispatchHit StaticIndex::TraceHolderDispatchField(
         if (op == 0xAA || op == 0xAB) { // tableswitch / lookupswitch
             const SimVal key = pop();
             if (key.kind != SimVal::Kind::Int) return hit;
+            takenSwitchKey = key.iv;
+            hasTakenSwitch = true;
             std::int32_t targetPc = ins.switchDefaultPc;
             for (const auto& [ck, cpc] : ins.switchCases) {
                 if (ck == key.iv) { targetPc = cpc; break; }
@@ -1266,6 +1406,8 @@ StaticIndex::HolderDispatchHit StaticIndex::TraceHolderDispatchField(
                 hit.fieldRef = rv.fieldRef;
                 hit.cipherRef = rv.cipherRef;
                 hit.hasCipher = rv.hasCipher;
+                hit.switchKey = takenSwitchKey;
+                hit.hasSwitchKey = hasTakenSwitch;
             }
             return hit;
         }

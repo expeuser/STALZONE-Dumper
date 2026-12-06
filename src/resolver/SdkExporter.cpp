@@ -225,6 +225,8 @@ bool SdkExporter::WriteFullJsonReport(
         for (std::size_t i = 0; i < codecs.size(); ++i) {
             const auto* cc = codecs[i];
             out << "    { \"axis\": \"" << JsonEscape(cc->axisName) << "\", \"via_holder\": " << (cc->viaHolder ? "true" : "false")
+                << ", \"uses_position_key\": " << (cc->usesPositionKey ? "true" : "false")
+                << ", \"position_key_offset\": \"" << ToHexStr(cc->positionKeyOff) << "\""
                 << ", \"entity_offset\": \"" << ToHexStr(cc->entityFieldOff)
                 << "\", \"holder_inner_offset\": \"" << ToHexStr(cc->holderInnerOff)
                 << "\", \"key_salt\": \"" << ToHexStr(cc->keySalt) << "\", \"alu_ops\": [";
@@ -416,40 +418,48 @@ bool SdkExporter::WriteCppSdkHeader(
 
     // Inline Coordinate Codec Helpers
     out << "namespace codecs {\n";
+    out << "inline constexpr bool kHasPositionKey = " << ((map.positionKeyField.offset != 0) ? "true" : "false") << ";\n";
+    if (map.positionKeyField.offset != 0) {
+        out << "inline constexpr std::uint32_t kPositionKeyOff = 0x" << std::hex << map.positionKeyField.offset << "U;\n" << std::dec;
+    } else {
+        out << "inline constexpr std::uint32_t kPositionKeyOff = kUnsetOffset;\n";
+    }
     auto emitAxis = [&](const char* axName, const CoordAxisCodec& c) {
         out << "inline constexpr bool kHas" << axName << " = " << (c.valid ? "true" : "false") << ";\n";
         out << "inline constexpr bool k" << axName << "ViaHolder = " << (c.viaHolder ? "true" : "false") << ";\n";
+        out << "inline constexpr bool k" << axName << "UsesPositionKey = " << (c.usesPositionKey ? "true" : "false") << ";\n";
         if (c.valid) {
             out << "inline constexpr std::uint32_t k" << axName << "EntityOff = 0x" << std::hex << c.entityFieldOff << "U;\n"
                 << "inline constexpr std::uint32_t k" << axName << "InnerOff  = 0x" << c.holderInnerOff << "U;\n"
                 << "inline constexpr std::uint32_t k" << axName << "Salt      = 0x" << c.keySalt << "U;\n" << std::dec;
-            out << "[[nodiscard]] inline double Decode" << axName << "(std::uint64_t rawBits) noexcept {\n";
-            if (!c.decodeOps.empty()) {
-                out << "    std::uint64_t v = rawBits;\n";
-                for (const auto& op : c.decodeOps) {
-                    switch (op.kind) {
-                    case AluOp::Kind::AddImm:
-                        out << "    v += 0x" << std::hex << op.imm << "ULL;\n" << std::dec;
-                        break;
-                    case AluOp::Kind::SubImm:
-                        out << "    v -= 0x" << std::hex << op.imm << "ULL;\n" << std::dec;
-                        break;
-                    case AluOp::Kind::XorImm:
-                        out << "    v ^= 0x" << std::hex << op.imm << "ULL;\n" << std::dec;
-                        break;
-                    case AluOp::Kind::RolImm:
-                        out << "    v = std::rotl(v, " << static_cast<unsigned>(op.imm & 63U) << ");\n";
-                        break;
-                    case AluOp::Kind::RorImm:
-                        out << "    v = std::rotr(v, " << static_cast<unsigned>(op.imm & 63U) << ");\n";
-                        break;
-                    }
-                }
-                out << "    return std::bit_cast<double>(v);\n";
+            out << "[[nodiscard]] inline double Decode" << axName << "(std::uint64_t rawBits, std::uint64_t positionKey = 0ULL) noexcept {\n";
+            if (c.usesPositionKey) {
+                out << "    std::uint64_t v = rawBits ^ positionKey;\n";
             } else {
-                out << "    return std::bit_cast<double>(rawBits);\n";
+                out << "    (void)positionKey;\n"
+                    << "    std::uint64_t v = rawBits;\n";
             }
-            out << "}\n";
+            for (const auto& op : c.decodeOps) {
+                switch (op.kind) {
+                case AluOp::Kind::AddImm:
+                    out << "    v += 0x" << std::hex << op.imm << "ULL;\n" << std::dec;
+                    break;
+                case AluOp::Kind::SubImm:
+                    out << "    v -= 0x" << std::hex << op.imm << "ULL;\n" << std::dec;
+                    break;
+                case AluOp::Kind::XorImm:
+                    out << "    v ^= 0x" << std::hex << op.imm << "ULL;\n" << std::dec;
+                    break;
+                case AluOp::Kind::RolImm:
+                    out << "    v = std::rotl(v, " << static_cast<unsigned>(op.imm & 63U) << ");\n";
+                    break;
+                case AluOp::Kind::RorImm:
+                    out << "    v = std::rotr(v, " << static_cast<unsigned>(op.imm & 63U) << ");\n";
+                    break;
+                }
+            }
+            out << "    return std::bit_cast<double>(v);\n"
+                << "}\n";
         } else {
             out << "inline constexpr std::uint32_t k" << axName << "EntityOff = kUnsetOffset;\n"
                 << "inline constexpr std::uint32_t k" << axName << "InnerOff  = kUnsetOffset;\n"
@@ -461,6 +471,65 @@ bool SdkExporter::WriteCppSdkHeader(
     emitAxis("PosZ", map.coordZ);
     emitAxis("PosPrevZ", map.coordPrevZ);
     out << "} // namespace codecs\n\n";
+
+    // LivingBase / LivingEntity / EntityPlayer Telemetry
+    out << "namespace telemetry {\n";
+    out << "inline constexpr bool kPlayerNameViaHolder = " << (map.telemetry.playerNameViaHolder ? "true" : "false") << ";\n"
+        << "inline constexpr std::uint32_t kPlayerNameHolderOff = 0x" << std::hex
+        << (map.telemetry.playerNameHolderOff != 0 ? map.telemetry.playerNameHolderOff : 0U) << "U;\n"
+        << "inline constexpr std::uint32_t kPlayerNameOff       = "
+        << (map.telemetry.playerNameField.offset != 0 ? ("0x" + ToHexStr(map.telemetry.playerNameField.offset).substr(2) + "U") : "kUnsetOffset")
+        << ";\n" << std::dec;
+    out << "inline constexpr bool kHasHealthDataEntry = " << ((map.telemetry.healthDataField.offset != 0 && map.telemetry.dataEntryKlass != 0) ? "true" : "false") << ";\n"
+        << "inline constexpr std::uint32_t kHealthDataFieldOff     = " << (map.telemetry.healthDataField.offset != 0 ? (std::string("0x") + ToHexStr(map.telemetry.healthDataField.offset).substr(2) + "U") : std::string("kUnsetOffset")) << ";\n"
+        << "inline constexpr std::uint32_t kHealthDataTypeClassOff = " << (map.telemetry.dataEntryTypeClassOff != 0 ? (std::string("0x") + ToHexStr(map.telemetry.dataEntryTypeClassOff).substr(2) + "U") : std::string("kUnsetOffset")) << ";\n"
+        << "inline constexpr std::uint32_t kHealthDataBaseValOff   = " << (map.telemetry.dataEntryBaseValOff != 0 ? (std::string("0x") + ToHexStr(map.telemetry.dataEntryBaseValOff).substr(2) + "U") : std::string("kUnsetOffset")) << ";\n"
+        << "inline constexpr std::uint32_t kHealthDataCurValOff    = " << (map.telemetry.dataEntryCurValOff != 0 ? (std::string("0x") + ToHexStr(map.telemetry.dataEntryCurValOff).substr(2) + "U") : std::string("kUnsetOffset")) << ";\n"
+        << "inline constexpr std::uint32_t kBoxedFloatValueOff     = " << (map.telemetry.boxedFloatValueOff != 0 ? (std::string("0x") + ToHexStr(map.telemetry.boxedFloatValueOff).substr(2) + "U") : std::string("kUnsetOffset")) << ";\n"
+        << "inline constexpr std::uint32_t kHealthFallbackFloatOff = " << (map.telemetry.healthFallbackFloatField.offset != 0 ? (std::string("0x") + ToHexStr(map.telemetry.healthFallbackFloatField.offset).substr(2) + "U") : std::string("kUnsetOffset")) << ";\n";
+
+    auto emitRot = [&](const char* rotName, const ResolvedFieldRef& ref, const RotChannelInfo& ch) {
+        const std::uint32_t entOff = ch.viaHolder ? ch.holderFieldOffset : ref.offset;
+        const std::uint32_t innOff = ch.viaHolder ? ch.innerFieldOffset : 0U;
+        out << "inline constexpr bool k" << rotName << "ViaHolder          = " << (ch.viaHolder ? "true" : "false") << ";\n"
+            << "inline constexpr bool k" << rotName << "HasCipher          = " << (ch.hasCipher ? "true" : "false") << ";\n"
+            << "inline constexpr bool k" << rotName << "FloatCodecVerified = " << (ch.floatCodecVerified ? "true" : "false") << ";\n"
+            << "inline constexpr std::uint32_t k" << rotName << "EntityOff = "
+            << (entOff != 0 ? ("0x" + ToHexStr(entOff).substr(2) + "U") : "kUnsetOffset") << ";\n"
+            << "inline constexpr std::uint32_t k" << rotName << "InnerOff  = "
+            << (innOff != 0 ? ("0x" + ToHexStr(innOff).substr(2) + "U") : "kUnsetOffset") << ";\n";
+        out << "[[nodiscard]] inline float Decode" << rotName << "(std::uint32_t rawBits) noexcept {\n"
+            << "    std::uint32_t v = rawBits;\n";
+        if (ch.hasCipher && ch.floatCodecVerified) {
+            for (const auto& op : ch.floatDecodeOps) {
+                const std::uint32_t imm = static_cast<std::uint32_t>(op.imm & 0xFFFFFFFFULL);
+                switch (op.kind) {
+                case AluOp::Kind::AddImm:
+                    out << "    v += 0x" << std::hex << imm << "U;\n" << std::dec;
+                    break;
+                case AluOp::Kind::SubImm:
+                    out << "    v -= 0x" << std::hex << imm << "U;\n" << std::dec;
+                    break;
+                case AluOp::Kind::XorImm:
+                    out << "    v ^= 0x" << std::hex << imm << "U;\n" << std::dec;
+                    break;
+                case AluOp::Kind::RolImm:
+                    out << "    v = std::rotl(v, " << static_cast<unsigned>(imm & 31U) << ");\n";
+                    break;
+                case AluOp::Kind::RorImm:
+                    out << "    v = std::rotr(v, " << static_cast<unsigned>(imm & 31U) << ");\n";
+                    break;
+                }
+            }
+        }
+        out << "    return std::bit_cast<float>(v);\n"
+            << "}\n";
+    };
+    emitRot("Yaw", map.telemetry.yawField, map.telemetry.yawChan);
+    emitRot("PrevYaw", map.telemetry.prevYawField, map.telemetry.prevYawChan);
+    emitRot("Pitch", map.telemetry.pitchField, map.telemetry.pitchChan);
+    emitRot("PrevPitch", map.telemetry.prevPitchField, map.telemetry.prevPitchChan);
+    out << "} // namespace telemetry\n\n";
 
     // Column-Major Matrix4f Layout
     out << "namespace matrix {\n"
@@ -476,6 +545,7 @@ bool SdkExporter::WriteCppSdkHeader(
     // Discovered World Container Offsets
     out << "namespace world {\n"
         << "struct WorldListLayout {\n"
+        << "    const char* role;\n"
         << "    const char* fieldName;\n"
         << "    std::uint32_t worldFieldOff;\n"
         << "    const char* containerClass;\n"
@@ -486,7 +556,7 @@ bool SdkExporter::WriteCppSdkHeader(
         << "inline constexpr std::array<WorldListLayout, " << map.worldContainerDetails.size() << "> kWorldLists = {{\n";
     for (std::size_t i = 0; i < map.worldContainerDetails.size(); ++i) {
         const auto& wc = map.worldContainerDetails[i];
-        out << "    { \"" << JsonEscape(wc.worldFieldName) << "\", 0x" << std::hex << wc.worldFieldOff
+        out << "    { \"" << JsonEscape(wc.role) << "\", \"" << JsonEscape(wc.worldFieldName) << "\", 0x" << std::hex << wc.worldFieldOff
             << "U, \"" << JsonEscape(wc.containerClass) << "\", 0x" << wc.arrayFieldOff
             << "U, 0x" << wc.sizeFieldOff << "U, 0x" << wc.keyArrayFieldOff << "U }" << std::dec
             << (i + 1 < map.worldContainerDetails.size() ? "," : "") << "\n";
@@ -584,7 +654,8 @@ bool SdkExporter::RunLiveVerification(
           map.localPlayerName);
 
     double x = 0, y = 0, z = 0;
-    const bool posOk = (map.localPlayerObj != 0) &&
+    const bool posOk = map.coordX.valid && map.coordY.valid && map.coordZ.valid &&
+        (map.localPlayerObj != 0) &&
         resolver.DecodeEntityPosition(map.localPlayerObj, map, x, y, z) &&
         std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
         (std::fabs(x) > 1e-6 || std::fabs(y) > 1e-6 || std::fabs(z) > 1e-6);
@@ -593,6 +664,20 @@ bool SdkExporter::RunLiveVerification(
         std::snprintf(buf, sizeof(buf), "X=%.3f Y=%.3f Z=%.3f", x, y, z);
         check("LocalPlayer XYZ codec", posOk, buf);
     }
+
+    std::string playerDispName = (map.localPlayerObj != 0)
+        ? resolver.ReadEntityDisplayName(map.localPlayerObj, map)
+        : std::string{};
+    if (playerDispName.empty()) playerDispName = map.telemetry.localPlayerNameStr;
+    std::string dummyTag;
+    if (map.localPlayerObj != 0 && map.telemetry.entityConstTagField.offset != 0) {
+        if (const auto cso = rt.ReadOopField(map.localPlayerObj, map.telemetry.entityConstTagField.offset); cso.has_value() && *cso != 0) {
+            dummyTag = rt.ReadJavaString(*cso).value_or("");
+        }
+    }
+    const bool nameOk = !playerDispName.empty() && playerDispName != dummyTag && map.telemetry.playerNameField.offset != 0;
+    check("EntityPlayer display name", nameOk,
+          nameOk ? ("\"" + playerDispName + "\"") : "unresolved_or_dummy");
 
     float yaw = 0, pitch = 0;
     const bool rotOk = (map.localPlayerObj != 0) &&
@@ -612,15 +697,30 @@ bool SdkExporter::RunLiveVerification(
     }
 
     std::size_t liveEnts = 0;
-    if (map.worldObj != 0 && !map.worldListFields.empty()) {
-        if (auto lo = rt.ReadOopField(map.worldObj, map.worldListFields.front().offset); lo.has_value() && *lo != 0) {
-            liveEnts = rt.ReadListObjects(*lo, 2048).size();
+    if (map.worldObj != 0) {
+        std::uint32_t probeOff = 0;
+        if (!map.worldContainerDetails.empty()) probeOff = map.worldContainerDetails.front().worldFieldOff;
+        else if (!map.worldListFields.empty()) probeOff = map.worldListFields.front().offset;
+        if (probeOff != 0) {
+            if (auto lo = rt.ReadOopField(map.worldObj, probeOff); lo.has_value() && *lo != 0) {
+                liveEnts = rt.ReadListObjects(*lo, 2048).size();
+            }
+        }
+        if (liveEnts == 0 && !map.worldContainerDetails.empty()) {
+            liveEnts = map.worldContainerDetails.front().liveCount;
         }
     }
     check("World entity list", map.worldObj != 0 && !map.worldContainerDetails.empty(),
           "entities=" + std::to_string(liveEnts));
-    check("Matrix4f ColMajor layout", map.matrix4fColMajorOk && !map.staticMatrices.empty(),
-          "active_matrices=" + std::to_string(map.staticMatrices.size()));
+
+    std::size_t classifiedMatrices = 0;
+    for (const auto& m : map.staticMatrices) {
+        if (m.columnMajorResolved && m.role != "Unordered") ++classifiedMatrices;
+    }
+    check("Matrix4f ColMajor layout",
+          map.matrix4fColMajorOk && !map.staticMatrices.empty() && classifiedMatrices > 0,
+          "active=" + std::to_string(map.staticMatrices.size()) +
+          " classified=" + std::to_string(classifiedMatrices));
     check("Core SDK coverage", map.sdkClasses.size() >= 35 && map.sdkFields.size() >= 30 && map.sdkMethods.size() >= 35,
           std::to_string(map.sdkClasses.size()) + " cls / " +
           std::to_string(map.sdkMethods.size()) + " mth / " +

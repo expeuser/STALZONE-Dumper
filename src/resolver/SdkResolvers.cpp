@@ -57,6 +57,9 @@ struct FieldChainResult {
     std::string holderFieldName;
     std::uint32_t holderFieldOffset = 0;
     std::string cipherDesc;
+    CpMemberRef cipherRef;
+    bool hasSwitchKey = false;
+    std::int32_t switchKey = 0;
     std::vector<FieldChainResult> variants;
 };
 
@@ -226,7 +229,10 @@ struct FieldChainResult {
                         fc.holderFieldOffset = hf->offset;
                         if (hit.hasCipher) {
                             fc.cipherDesc = hit.cipherRef.owner + "." + hit.cipherRef.name + hit.cipherRef.descriptor;
+                            fc.cipherRef = hit.cipherRef;
                         }
+                        fc.hasSwitchKey = hit.hasSwitchKey;
+                        fc.switchKey = hit.switchKey;
                         cands.push_back(std::move(fc));
                     }
                     if (!cands.empty()) {
@@ -544,9 +550,18 @@ void ResolveCoreAndStaticCoords(StaticIndex& idx, StalzoneResolvedMap& map) {
                     }
                 }
                 if (coords.size() != 3) return false;
+                const char* axisNames[3] = { "posX", "posY", "posZ" };
                 const char* rawNames[3] = { "Entity.rawX", "Entity.rawY", "Entity.rawZ" };
                 const char* getNames[3] = { "Entity.getX", "Entity.getY", "Entity.getZ" };
                 CoordAxisCodec* codecs[3] = { &map.coordX, &map.coordY, &map.coordZ };
+
+                std::vector<CoordAxisCodec> rtPool;
+                for (const CoordAxisCodec* rc : codecs) {
+                    if (rc->valid) rtPool.push_back(*rc);
+                }
+                std::vector<bool> rtUsed(rtPool.size(), false);
+                std::array<CoordAxisCodec, 3> aligned{};
+
                 for (int axis = 0; axis < 3; ++axis) {
                     const auto& c = coords[static_cast<std::size_t>(axis)];
                     const auto* gm = idx.FindMethod(map.entityKlass, c.getter, "()D");
@@ -557,16 +572,66 @@ void ResolveCoreAndStaticCoords(StaticIndex& idx, StalzoneResolvedMap& map) {
                     RecordSdkFieldChain(map, rawNames[axis], "Entity", map.entityName, c.rawField, 96, "static", "raw coordinate from Entity getter");
                     if (c.keyField.ok) {
                         RecordSdkFieldChain(map, "Entity.positionKey", "Entity", map.entityName, c.keyField, 96, "static", "long XOR key used by Entity coordinate helper");
+                        if (map.positionKeyField.offset == 0) {
+                            map.positionKeyField = ResolvedFieldRef{ c.keyField.fieldName, "J", c.keyField.offset, false, 0 };
+                        }
                     }
-                    if (!codecs[axis]->valid && c.rawField.ok) {
-                        codecs[axis]->valid = true;
-                        codecs[axis]->viaHolder = c.rawField.viaHolder;
-                        codecs[axis]->entityFieldOff = c.rawField.viaHolder ? c.rawField.holderFieldOffset : c.rawField.offset;
-                        codecs[axis]->entityFieldName = c.rawField.viaHolder ? c.rawField.holderFieldName : c.rawField.fieldName;
-                        codecs[axis]->holderInnerOff = c.rawField.viaHolder ? c.rawField.offset : 0;
-                        codecs[axis]->holderInnerName = c.rawField.viaHolder ? c.rawField.fieldName : "";
-                        codecs[axis]->holderClassName = c.rawField.holderClass;
-                        codecs[axis]->decodeOps = c.ops;
+
+                    CoordAxisCodec chosen{};
+                    bool matchedRt = false;
+                    if (c.rawField.ok) {
+                        const std::uint32_t staticEntOff = c.rawField.viaHolder ? c.rawField.holderFieldOffset : c.rawField.offset;
+                        const std::uint32_t staticInOff  = c.rawField.viaHolder ? c.rawField.offset : 0;
+                        for (std::size_t ri = 0; ri < rtPool.size(); ++ri) {
+                            if (rtUsed[ri]) continue;
+                            const auto& rc = rtPool[ri];
+                            if (rc.viaHolder == c.rawField.viaHolder &&
+                                rc.entityFieldOff == staticEntOff &&
+                                (!rc.viaHolder || rc.holderInnerOff == staticInOff)) {
+                                chosen = rc;
+                                rtUsed[ri] = true;
+                                matchedRt = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matchedRt && c.rawField.ok) {
+                        chosen.valid = true;
+                        chosen.viaHolder = c.rawField.viaHolder;
+                        chosen.entityFieldOff = c.rawField.viaHolder ? c.rawField.holderFieldOffset : c.rawField.offset;
+                        chosen.entityFieldName = c.rawField.viaHolder ? c.rawField.holderFieldName : c.rawField.fieldName;
+                        chosen.holderInnerOff = c.rawField.viaHolder ? c.rawField.offset : 0;
+                        chosen.holderInnerName = c.rawField.viaHolder ? c.rawField.fieldName : "";
+                        chosen.holderClassName = c.rawField.holderClass;
+                        if (gm != nullptr && gm->method.IsCompiled() && gm->method.fromCompiledEntry != 0) {
+                            chosen.getterMethodEntry = gm->method.fromCompiledEntry;
+                        }
+                        chosen.decodeOps = c.ops;
+                    }
+                    if (chosen.valid) {
+                        chosen.axisName = axisNames[axis];
+                        if (c.keyField.ok) {
+                            chosen.usesPositionKey = true;
+                            chosen.positionKeyOff = c.keyField.offset;
+                        }
+                    }
+                    aligned[static_cast<std::size_t>(axis)] = std::move(chosen);
+                }
+
+                // Assign aligned (X, Y, Z) slots cleanly while preserving any extra unmatched runtime axis only if an aligned slot is still empty
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (!aligned[static_cast<std::size_t>(axis)].valid) {
+                        for (std::size_t ri = 0; ri < rtPool.size(); ++ri) {
+                            if (!rtUsed[ri]) {
+                                aligned[static_cast<std::size_t>(axis)] = rtPool[ri];
+                                aligned[static_cast<std::size_t>(axis)].axisName = axisNames[axis];
+                                rtUsed[ri] = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (aligned[static_cast<std::size_t>(axis)].valid) {
+                        *codecs[axis] = std::move(aligned[static_cast<std::size_t>(axis)]);
                     }
                 }
                 return true;
@@ -938,26 +1003,32 @@ void ResolveMatricesStatic(StaticIndex& idx, StalzoneResolvedMap& map) {
             for (std::size_t i = 0; i + 1 < ctor->insns.size(); ++i) {
                 const auto& ld = ctor->insns[i];
                 const auto& call = ctor->insns[i + 1];
-                if (ld.isLocalLoad && ld.intVal >= 1 && ld.intVal <= 16 &&
-                    call.stdOp == 0xB6 && call.memberRef.owner == matrixName &&
-                    call.memberRef.descriptor == "(F)L" + matrixName + ";") {
-                    const auto fc = ResolveFieldReturnedByMethod(idx, matCls->klassVa, call.memberRef.name, call.memberRef.descriptor);
-                    // Wait: setter writes a float field! Check PUTFIELD inside setter
-                    const MethodBody* sb = idx.FindMethod(matCls->klassVa, call.memberRef.name, call.memberRef.descriptor);
-                    if (sb != nullptr) {
-                        for (const auto& si : sb->insns) {
-                            if (si.stdOp == 0xB5 && si.memberRef.owner == matrixName && si.memberRef.descriptor == "F") {
-                                if (const auto* jf = LookupDeclaredField(idx, matCls->klassVa, si.memberRef.name, "F")) {
-                                    offs[static_cast<std::size_t>(ld.intVal - 1)] = jf->offset;
-                                    names[static_cast<std::size_t>(ld.intVal - 1)] = jf->name;
-                                    ++foundCount;
-                                    break;
+                    if (ld.isLocalLoad && ld.intVal >= 1 && ld.intVal <= 16) {
+                        const std::size_t slotIdx = static_cast<std::size_t>(ld.intVal - 1);
+                        if (offs[slotIdx] != 0) continue;
+                        if (call.stdOp == 0xB5 && call.memberRef.owner == matrixName && call.memberRef.descriptor == "F") {
+                            if (const auto* jf = LookupDeclaredField(idx, matCls->klassVa, call.memberRef.name, "F")) {
+                                offs[slotIdx] = jf->offset;
+                                names[slotIdx] = jf->name;
+                                ++foundCount;
+                            }
+                        } else if (call.stdOp == 0xB6 && call.memberRef.owner == matrixName &&
+                                   call.memberRef.descriptor == "(F)L" + matrixName + ";") {
+                            const MethodBody* sb = idx.FindMethod(matCls->klassVa, call.memberRef.name, call.memberRef.descriptor);
+                            if (sb != nullptr) {
+                                for (const auto& si : sb->insns) {
+                                    if (si.stdOp == 0xB5 && si.memberRef.owner == matrixName && si.memberRef.descriptor == "F") {
+                                        if (const auto* jf = LookupDeclaredField(idx, matCls->klassVa, si.memberRef.name, "F")) {
+                                            offs[slotIdx] = jf->offset;
+                                            names[slotIdx] = jf->name;
+                                            ++foundCount;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    (void)fc;
-                }
             }
             if (foundCount == 16) {
                 map.matrix4fColMajorOffsets = offs;
@@ -1105,6 +1176,31 @@ void ResolveCameraRotationStatic(StaticIndex& idx, StalzoneResolvedMap& map) {
                         chan.holderFieldOffset = fc.holderFieldOffset;
                         chan.innerFieldOffset = fc.offset;
                         chan.hasCipher = !fc.cipherDesc.empty();
+                        if (chan.hasCipher && fc.hasSwitchKey && fc.cipherRef.valid) {
+                            const auto* ifaceCls = idx.PrimaryClass(fc.cipherRef.owner);
+                            for (std::uintptr_t implVa : idx.ClassesReferencingClass(fc.cipherRef.owner)) {
+                                if (ifaceCls != nullptr && implVa == ifaceCls->klassVa) continue;
+                                const auto* cm = idx.FindMethod(implVa, fc.cipherRef.name, fc.cipherRef.descriptor);
+                                if (cm == nullptr || cm->insns.empty()) continue;
+                                std::vector<CodecAluStep> fSteps;
+                                if (BytecodeDecoder::ExtractFloatCipherSteps(cm->insns, fc.switchKey, fSteps)) {
+                                    chan.floatDecodeOps.clear();
+                                    for (const auto& st : fSteps) {
+                                        AluOp ao{};
+                                        ao.imm = (st.kind == CodecAluStep::Kind::Rol || st.kind == CodecAluStep::Kind::Ror) ? st.rot : st.imm;
+                                        switch (st.kind) {
+                                        case CodecAluStep::Kind::Add: ao.kind = AluOp::Kind::AddImm; break;
+                                        case CodecAluStep::Kind::Sub: ao.kind = AluOp::Kind::SubImm; break;
+                                        case CodecAluStep::Kind::Xor: ao.kind = AluOp::Kind::XorImm; break;
+                                        case CodecAluStep::Kind::Rol: ao.kind = AluOp::Kind::RolImm; break;
+                                        case CodecAluStep::Kind::Ror: ao.kind = AluOp::Kind::RorImm; break;
+                                        }
+                                        chan.floatDecodeOps.push_back(ao);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                         if (fallback.offset == 0) {
                             const std::string symName = fc.viaHolder ? (fc.holderFieldName + "." + fc.fieldName) : fc.fieldName;
                             fallback = ResolvedFieldRef{ symName, "F", fc.offset, false, 0 };
@@ -2205,8 +2301,11 @@ void ResolveInventoryItemsAndDetectorsStatic(StaticIndex& idx, StalzoneResolvedM
                                     }
                                     return nullptr;
                                 }()) {
-                                    // ItemStack.(I) method returning ()I backed by field?
-                                    (void)idGet;
+                                    map.PutSdkField("Item.id", "Item", itCls, itf.name, "I", itf.offset, false,
+                                                    90, "static", "numeric item id read by ()I getter");
+                                    map.PutSdkMethod("Item.getId", "Item", itCls, idGet->method.name, idGet->method.descriptor,
+                                                     idGet->method.flags, idGet->method.methodVa, idGet->method.nmethodVa,
+                                                     idGet->method.codeSpan, 90, "static", "()I item id getter");
                                     break;
                                 }
                             }
@@ -2214,7 +2313,7 @@ void ResolveInventoryItemsAndDetectorsStatic(StaticIndex& idx, StalzoneResolvedM
                         break;
                     }
                 }
-                // ItemStack.getStackSize / damage (S field returned by ()I)
+                // ItemStack.damageOrMeta (S) / ItemStack.stackSize (I)
                 for (const auto& sm : idx.MethodsOf(stackKlass)) {
                     if (!sm.method.IsStatic() && sm.method.descriptor == "()I" && sm.insns.size() <= 6) {
                         for (const auto& ins : sm.insns) {
@@ -2222,6 +2321,12 @@ void ResolveInventoryItemsAndDetectorsStatic(StaticIndex& idx, StalzoneResolvedM
                                 if (const auto* sf = LookupDeclaredField(idx, stackKlass, ins.memberRef.name, "S")) {
                                     map.PutSdkField("ItemStack.damageOrMeta", "ItemStack", stackName, sf->name, "S", sf->offset,
                                                     false, 88, "static", "short metadata/damage read by ()I");
+                                }
+                            } else if (ins.stdOp == 0xB4 && ins.memberRef.owner == stackName && ins.memberRef.descriptor == "I" &&
+                                       !map.sdkFields.count("ItemStack.stackSize")) {
+                                if (const auto* sf = LookupDeclaredField(idx, stackKlass, ins.memberRef.name, "I")) {
+                                    map.PutSdkField("ItemStack.stackSize", "ItemStack", stackName, sf->name, "I", sf->offset,
+                                                    false, 85, "static", "stack count read by ()I");
                                 }
                             }
                         }
