@@ -56,6 +56,7 @@ struct StaticCoordCodecProgram {
 // Decodes live STALZONE HotSpot bytecodes into canonical JVM instructions.
 class BytecodeDecoder {
 public:
+    void LoadStaticDefaults() noexcept;
     bool Calibrate(JvmRuntime& jvm);
     [[nodiscard]] bool IsCalibrated() const noexcept { return calibrated_; }
 

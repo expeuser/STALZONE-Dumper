@@ -113,7 +113,7 @@ std::string DescriptorInternalName(std::string_view objDesc) {
     return {};
 }
 
-bool BytecodeDecoder::Calibrate(JvmRuntime& jvm) {
+void BytecodeDecoder::LoadStaticDefaults() noexcept {
     table_.fill(OpEntry{ 0, 0, false });
     branchMap_.fill(0);
     switchMap_.fill(0);
@@ -193,6 +193,11 @@ bool BytecodeDecoder::Calibrate(JvmRuntime& jvm) {
                               std::uint8_t{0xC1}, std::uint8_t{0xD1}, std::uint8_t{0x8A} }) {
         wideAllowed_[wop] = true;
     }
+    calibrated_ = true;
+}
+
+bool BytecodeDecoder::Calibrate(JvmRuntime& jvm) {
+    LoadStaticDefaults();
 
     // Live self-verification against java/lang/Object.toString()Ljava/lang/String;
     calibrated_ = false;
@@ -374,37 +379,78 @@ std::vector<DecodedInsn> BytecodeDecoder::Decode(
             continue;
         }
 
-        // 3. Inline obfuscated constant transforms (0x7D, 0x4F, 0x51, 0x94)
-        if (op == 0x7D || op == 0x4F || op == 0x51 || op == 0x94) {
+        // 3. Inline obfuscated constant transforms (0x36, 0x4F, 0x51, 0x7D, 0x94, 0xD0)
+        // Verified directly against live C2 Parse::do_one_bytecode switch table in jvm.dll.
+        if (op == 0x36 || op == 0x4F || op == 0x51 || op == 0x7D || op == 0x94 || op == 0xD0) {
             if (cursor + 2 > code.size()) break;
             const std::uint8_t sel = code[cursor + 1];
-            if (op == 0x51 || op == 0x94) {
-                auto emitLong = [&](std::uint8_t aluStdOp, std::uint64_t val) {
-                    PushAluConstOrBin(out, pc, op, 0x14, static_cast<std::int64_t>(val), true);
-                    PushAluConstOrBin(out, pc, op, aluStdOp, 0, false);
-                };
-                if (op == 0x51) {
-                    switch (sel) {
-                    case 0x16: emitLong(0x61, 0xC487E9870BC4D360ULL); emitLong(0x65, 0xBE8E057C311BA002ULL); emitLong(0x61, 0x3D00006923D7AFCFULL); break;
-                    case 0x44: emitLong(0x65, 0xA7ABC1F01D1CCC6FULL); emitLong(0x65, 0xF32A7EE0AFC1C911ULL); emitLong(0x65, 0xB74EE7F8BBBEBC85ULL); emitLong(0x65, 0x6A420B6DD5BBABADULL); break;
-                    case 0x64: emitLong(0x61, 0x01A88254E22F4869ULL); emitLong(0x83, 0x6C7D43767227DC66ULL); emitLong(0x65, 0xFEF04C6D09D1F475ULL); emitLong(0x65, 0xD058ED2A87058DFEULL); emitLong(0x65, 0x054FB5A14E624DF2ULL); break;
-                    case 0x8E: emitLong(0x83, 0x8D84B54C63AD7AE7ULL); emitLong(0x65, 0xF5EE9D6266B31C2EULL); emitLong(0x83, 0x7E056772C11CB837ULL); break;
-                    case 0x97: emitLong(0x65, 0x4BEE273224037054ULL); emitLong(0x65, 0x550A8ECCE3646921ULL); emitLong(0x61, 0x2D4A20E585F0BF96ULL); emitLong(0x83, 0x5B870E300C4E662FULL); emitLong(0x65, 0x9D1C5C1982F88129ULL); break;
-                    case 0xB4: emitLong(0x65, 0x0A7E7078CF2F197AULL); emitLong(0x65, 0x5E1F89103C7F3489ULL); emitLong(0x65, 0x368B36BC0E42A447ULL); break;
-                    case 0xBD: emitLong(0x83, 0x5E3CFC7CD3E72EAAULL); emitLong(0x83, 0x7B8116D2F09787F8ULL); emitLong(0x83, 0xC01B7EA78E9F7F64ULL); emitLong(0x83, 0xEA8E68A41A4A2B83ULL); emitLong(0x61, 0xCAFBC5CB08193240ULL); emitLong(0x61, 0xACC852F1818AE8A9ULL); break;
-                    default: break;
-                    }
-                } else {
-                    switch (sel) {
-                    case 0x03: emitLong(0x61, 0x054FB5A14E624DF2ULL); emitLong(0x61, 0xD058ED2A87058DFEULL); emitLong(0x61, 0xFEF04C6D09D1F475ULL); emitLong(0x83, 0x6C7D43767227DC66ULL); emitLong(0x65, 0x01A88254E22F4869ULL); break;
-                    case 0x1E: emitLong(0x61, 0x368B36BC0E42A447ULL); emitLong(0x61, 0x5E1F89103C7F3489ULL); emitLong(0x61, 0x0A7E7078CF2F197AULL); break;
-                    case 0x45: emitLong(0x83, 0x7E056772C11CB837ULL); emitLong(0x61, 0xF5EE9D6266B31C2EULL); emitLong(0x83, 0x8D84B54C63AD7AE7ULL); break;
-                    case 0x86: emitLong(0x65, 0x3D00006923D7AFCFULL); emitLong(0x61, 0xBE8E057C311BA002ULL); emitLong(0x65, 0xC487E9870BC4D360ULL); break;
-                    case 0xC6: emitLong(0x61, 0x6A420B6DD5BBABADULL); emitLong(0x61, 0xB74EE7F8BBBEBC85ULL); emitLong(0x61, 0xF32A7EE0AFC1C911ULL); emitLong(0x61, 0xA7ABC1F01D1CCC6FULL); break;
-                    case 0xF1: emitLong(0x65, 0xACC852F1818AE8A9ULL); emitLong(0x65, 0xCAFBC5CB08193240ULL); emitLong(0x83, 0xEA8E68A41A4A2B83ULL); emitLong(0x83, 0xC01B7EA78E9F7F64ULL); emitLong(0x83, 0x7B8116D2F09787F8ULL); emitLong(0x83, 0x5E3CFC7CD3E72EAAULL); break;
-                    case 0xFE: emitLong(0x61, 0x9D1C5C1982F88129ULL); emitLong(0x83, 0x5B870E300C4E662FULL); emitLong(0x65, 0x2D4A20E585F0BF96ULL); emitLong(0x61, 0x550A8ECCE3646921ULL); emitLong(0x61, 0x4BEE273224037054ULL); break;
-                    default: break;
-                    }
+            auto emitLong = [&](std::uint8_t aluStdOp, std::uint64_t val) {
+                PushAluConstOrBin(out, pc, op, 0x14, static_cast<std::int64_t>(val), true);
+                PushAluConstOrBin(out, pc, op, aluStdOp, 0, false);
+            };
+            auto emitInt = [&](std::uint8_t aluStdOp, std::uint32_t val) {
+                PushAluConstOrBin(out, pc, op, 0x12, static_cast<std::int32_t>(val), true);
+                PushAluConstOrBin(out, pc, op, aluStdOp, 0, false);
+            };
+            if (op == 0x36) {
+                switch (sel) {
+                case 0x3A: emitInt(0x82, 0x5CU); emitInt(0x60, 0x6FU); emitInt(0x78, 0x18U); emitInt(0x7C, 0x18U); break;
+                case 0x45: emitInt(0x64, 0x6FU); emitInt(0x82, 0x5CU); emitInt(0x78, 0x18U); emitInt(0x7C, 0x18U); break;
+                case 0x57: emitInt(0x60, 0xFFFFFFC2U); emitInt(0x64, 0xFFFFFFA5U); emitInt(0x60, 0xFFFFFFD5U); emitInt(0x60, 0xFFFFFF8CU); emitInt(0x82, 0xFFFFFFC3U); emitInt(0x64, 0xFFFFFFC8U); emitInt(0x78, 0x18U); emitInt(0x7C, 0x18U); break;
+                case 0xC8: emitInt(0x60, 0xFFFFFFC8U); emitInt(0x82, 0xFFFFFFC3U); emitInt(0x64, 0xFFFFFF8CU); emitInt(0x64, 0xFFFFFFD5U); emitInt(0x60, 0xFFFFFFA5U); emitInt(0x64, 0xFFFFFFC2U); emitInt(0x78, 0x18U); emitInt(0x7C, 0x18U); break;
+                default: break;
+                }
+            } else if (op == 0x4F) {
+                switch (sel) {
+                case 0x3A: emitInt(0x82, 0xC58U); emitInt(0x64, 0x551EU); emitInt(0x78, 0x10U); emitInt(0x7C, 0x10U); break;
+                case 0xAF: emitInt(0x64, 0xFFFFC339U); emitInt(0x64, 0xFFFFD6AEU); emitInt(0x82, 0xFFFFBA92U); emitInt(0x60, 0x23E0U); emitInt(0x78, 0x10U); emitInt(0x7C, 0x10U); break;
+                case 0xBB: emitInt(0x64, 0x23E0U); emitInt(0x82, 0xFFFFBA92U); emitInt(0x60, 0xFFFFD6AEU); emitInt(0x60, 0xFFFFC339U); emitInt(0x78, 0x10U); emitInt(0x7C, 0x10U); break;
+                case 0xC3: emitInt(0x60, 0x551EU); emitInt(0x82, 0xC58U); emitInt(0x78, 0x10U); emitInt(0x7C, 0x10U); break;
+                default: break;
+                }
+            } else if (op == 0x7D) {
+                switch (sel) {
+                case 0x12: emitInt(0x60, 0x4953912FU); emitInt(0x82, 0x197F81A4U); emitInt(0x82, 0x70BBAA87U); break;
+                case 0x5A: emitInt(0x82, 0x5044DC48U); emitInt(0x64, 0xFC65F159U); emitInt(0x60, 0x480592A7U); break;
+                case 0x63: emitInt(0x64, 0xBEA815BDU); emitInt(0x64, 0xACAB7A6CU); emitInt(0x60, 0x19074485U); emitInt(0x64, 0xC1402AD8U); emitInt(0x64, 0x82525C35U); emitInt(0x64, 0x2C8F159BU); break;
+                case 0x98: emitInt(0x64, 0x609D1E22U); emitInt(0x64, 0xB3E6ED04U); emitInt(0x60, 0x352BF6AAU); emitInt(0x60, 0x99118FEDU); emitInt(0x60, 0x567C7AE4U); emitInt(0x64, 0x7CF74750U); break;
+                case 0xC0: emitInt(0x60, 0x2C8F159BU); emitInt(0x60, 0x82525C35U); emitInt(0x60, 0xC1402AD8U); emitInt(0x64, 0x19074485U); emitInt(0x60, 0xACAB7A6CU); emitInt(0x60, 0xBEA815BDU); break;
+                case 0xD6: emitInt(0x60, 0x7CF74750U); emitInt(0x64, 0x567C7AE4U); emitInt(0x64, 0x99118FEDU); emitInt(0x64, 0x352BF6AAU); emitInt(0x60, 0xB3E6ED04U); emitInt(0x60, 0x609D1E22U); break;
+                case 0xF0: emitInt(0x64, 0x480592A7U); emitInt(0x60, 0xFC65F159U); emitInt(0x82, 0x5044DC48U); break;
+                case 0xF4: emitInt(0x82, 0x70BBAA87U); emitInt(0x82, 0x197F81A4U); emitInt(0x64, 0x4953912FU); break;
+                default: break;
+                }
+            } else if (op == 0x51) {
+                switch (sel) {
+                case 0x16: emitLong(0x61, 0xC487E9870BC4D360ULL); emitLong(0x65, 0xBE8E057C311BA002ULL); emitLong(0x61, 0x3D00006923D7AFCFULL); break;
+                case 0x44: emitLong(0x65, 0xA7ABC1F01D1CCC6FULL); emitLong(0x65, 0xF32A7EE0AFC1C911ULL); emitLong(0x65, 0xB74EE7F8BBBEBC85ULL); emitLong(0x65, 0x6A420B6DD5BBABADULL); break;
+                case 0x64: emitLong(0x61, 0x01A88254E22F4869ULL); emitLong(0x83, 0x6C7D43767227DC66ULL); emitLong(0x65, 0xFEF04C6D09D1F475ULL); emitLong(0x65, 0xD058ED2A87058DFEULL); emitLong(0x65, 0x054FB5A14E624DF2ULL); break;
+                case 0x8E: emitLong(0x83, 0x8D84B54C63AD7AE7ULL); emitLong(0x65, 0xF5EE9D6266B31C2EULL); emitLong(0x83, 0x7E056772C11CB837ULL); break;
+                case 0x97: emitLong(0x65, 0x4BEE273224037054ULL); emitLong(0x65, 0x550A8ECCE3646921ULL); emitLong(0x61, 0x2D4A20E585F0BF96ULL); emitLong(0x83, 0x5B870E300C4E662FULL); emitLong(0x65, 0x9D1C5C1982F88129ULL); break;
+                case 0xB4: emitLong(0x65, 0x0A7E7078CF2F197AULL); emitLong(0x65, 0x5E1F89103C7F3489ULL); emitLong(0x65, 0x368B36BC0E42A447ULL); break;
+                case 0xBD: emitLong(0x83, 0x5E3CFC7CD3E72EAAULL); emitLong(0x83, 0x7B8116D2F09787F8ULL); emitLong(0x83, 0xC01B7EA78E9F7F64ULL); emitLong(0x83, 0xEA8E68A41A4A2B83ULL); emitLong(0x61, 0xCAFBC5CB08193240ULL); emitLong(0x61, 0xACC852F1818AE8A9ULL); break;
+                default: break;
+                }
+            } else if (op == 0x94) {
+                switch (sel) {
+                case 0x03: emitLong(0x61, 0x054FB5A14E624DF2ULL); emitLong(0x61, 0xD058ED2A87058DFEULL); emitLong(0x61, 0xFEF04C6D09D1F475ULL); emitLong(0x83, 0x6C7D43767227DC66ULL); emitLong(0x65, 0x01A88254E22F4869ULL); break;
+                case 0x1A: emitLong(0x65, 0x3D00006923D7AFCFULL); emitLong(0x61, 0xBE8E057C311BA002ULL); emitLong(0x65, 0xC487E9870BC4D360ULL); break;
+                case 0x4F: emitLong(0x65, 0xB0EC91963B97F6CBULL); emitLong(0x65, 0xE50247B30AF724FAULL); emitLong(0x83, 0x64B4A7DB85EC11CCULL); emitLong(0x65, 0x8A38316720F21F44ULL); break;
+                case 0xA3: emitLong(0x65, 0xC47984BB63EBC2CEULL); emitLong(0x61, 0x05573E42B1A031B6ULL); emitLong(0x83, 0xE8AA71B51687FF67ULL); emitLong(0x83, 0x0FBF933B2CCB9EC4ULL); break;
+                case 0xD0: emitLong(0x61, 0x6A420B6DD5BBABADULL); emitLong(0x61, 0xB74EE7F8BBBEBC85ULL); emitLong(0x61, 0xF32A7EE0AFC1C911ULL); emitLong(0x61, 0xA7ABC1F01D1CCC6FULL); break;
+                case 0xEF: emitLong(0x61, 0x9D1C5C1982F88129ULL); emitLong(0x83, 0x5B870E300C4E662FULL); emitLong(0x65, 0x2D4A20E585F0BF96ULL); emitLong(0x61, 0x550A8ECCE3646921ULL); emitLong(0x61, 0x4BEE273224037054ULL); break;
+                case 0xF4: emitLong(0x83, 0x7E056772C11CB837ULL); emitLong(0x61, 0xF5EE9D6266B31C2EULL); emitLong(0x83, 0x8D84B54C63AD7AE7ULL); break;
+                default: break;
+                }
+            } else { // op == 0xD0
+                switch (sel) {
+                case 0x16: emitLong(0x65, 0xACC852F1818AE8A9ULL); emitLong(0x65, 0xCAFBC5CB08193240ULL); emitLong(0x83, 0xEA8E68A41A4A2B83ULL); emitLong(0x83, 0xC01B7EA78E9F7F64ULL); emitLong(0x83, 0x7B8116D2F09787F8ULL); emitLong(0x83, 0x5E3CFC7CD3E72EAAULL); break;
+                case 0x1C: emitLong(0x61, 0x8A38316720F21F44ULL); emitLong(0x83, 0x64B4A7DB85EC11CCULL); emitLong(0x61, 0xE50247B30AF724FAULL); emitLong(0x61, 0xB0EC91963B97F6CBULL); break;
+                case 0x37: emitLong(0x61, 0x105C435985315E57ULL); emitLong(0x61, 0xCDAEB191F00A39FDULL); emitLong(0x83, 0xCE9C1ED891FCFE9DULL); break;
+                case 0x41: emitLong(0x83, 0x0FBF933B2CCB9EC4ULL); emitLong(0x83, 0xE8AA71B51687FF67ULL); emitLong(0x65, 0x05573E42B1A031B6ULL); emitLong(0x61, 0xC47984BB63EBC2CEULL); break;
+                case 0x67: emitLong(0x61, 0x368B36BC0E42A447ULL); emitLong(0x61, 0x5E1F89103C7F3489ULL); emitLong(0x61, 0x0A7E7078CF2F197AULL); break;
+                case 0xE3: emitLong(0x83, 0xCE9C1ED891FCFE9DULL); emitLong(0x65, 0xCDAEB191F00A39FDULL); emitLong(0x65, 0x105C435985315E57ULL); break;
+                default: break;
                 }
             }
             lastStdOp = 0x00;

@@ -3,6 +3,7 @@
 #include "emu/RemoteEmulator.hpp"
 #include "jvm/JvmLayout.hpp"
 #include "jvm/JvmRuntime.hpp"
+#include "resolver/ClassExporter.hpp"
 #include "resolver/SdkExporter.hpp"
 #include "resolver/StalzoneResolver.hpp"
 #include "resolver/StaticAnalyzer.hpp"
@@ -52,8 +53,12 @@ struct CliOptions {
     std::string disasmMethod;
     std::vector<std::uintptr_t> inspectObjs;
     std::string grepNeedle;
-    bool dumpStrings = false;
+    bool dumpStrings = true;
     std::string outStringsPath = "sz_strings.txt";
+    bool dumpClasses = true;
+    bool dumpAllClasses = false;
+    std::string dumpClassesDir = "sz_classes";
+    std::string dumpClassesFilter;
     bool watch = false;
     bool verify = false;
     bool collect = false;
@@ -80,7 +85,7 @@ void PauseIfOwnConsole() noexcept {
 
 void PrintHelp(const char* argv0) {
     std::printf(
-        "sz_dumper v3.0.0-beta - External Dual-Mode STALZONE JVM Dumper & Resolver (CLI)\n"
+        "sz_dumper v3.1.0 - External Dual-Mode STALZONE JVM Dumper & Resolver (CLI)\n"
         "Usage: %s [options]\n\n"
         "Access backend (dual-mode):\n"
         "  --rpm                 Standard local ReadProcessMemory mode (default with CLI flags)\n"
@@ -99,7 +104,11 @@ void PrintHelp(const char* argv0) {
         "  --disasm <cls> [m]    Disassemble decoded bytecode instructions for class / method\n"
         "  --obj <hex[,hex..]>   Inspect live heap object(s): class chain, fields, sub-objects, arrays\n"
         "  --grep <substr>       Search all loaded classes CP UTF-8 strings for substring\n"
-        "  --strings [path]      Dump full decrypted strings.dat table (default: sz_strings.txt)\n"
+        "  --strings [path]      Dump full decrypted strings.dat table (default: auto -> sz_strings.txt)\n"
+        "  --dump-classes [dir]  Custom output dir for full decrypted game classes dump (default: auto -> sz_classes)\n"
+        "  --dump-classes-filter <s>  Only export classes whose name matches substring\n"
+        "  --dump-all-classes    Include JDK & third-party library classes in class dump\n"
+        "  --no-classes          Skip writing sz_classes/ stubs, JSON, and sz_internal_sdk.hpp\n"
         "  --collect [sec]       Poll live ClassLoaders for dynamically/temporarily loaded classes (default: 5s)\n"
         "  --collect-cache <p>   Accumulated dynamic classes file (default: sz_collect_cache.txt)\n"
         "  --verify              Run live verification checks (XYZ/yaw/pitch/HP/World/Matrices) after resolving\n"
@@ -214,6 +223,23 @@ bool ParseArgs(int argc, char** argv, CliOptions& opts, std::string& outErr) {
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 opts.outStringsPath = argv[++i];
             }
+        } else if (arg == "--dump-classes") {
+            opts.dumpClasses = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                opts.dumpClassesDir = argv[++i];
+            }
+        } else if (arg == "--dump-classes-filter") {
+            if (i + 1 >= argc) {
+                outErr = "--dump-classes-filter requires a substring";
+                return false;
+            }
+            opts.dumpClasses = true;
+            opts.dumpClassesFilter = argv[++i];
+        } else if (arg == "--dump-all-classes") {
+            opts.dumpClasses = true;
+            opts.dumpAllClasses = true;
+        } else if (arg == "--no-classes") {
+            opts.dumpClasses = false;
         } else if (arg == "--watch") {
             opts.watch = true;
         } else if (arg == "--verify") {
@@ -502,7 +528,7 @@ int main(int argc, char** argv) {
         const bool dmaReady = szd::IsDmaRuntimeAvailable();
         std::printf(
             "====================================================================\n"
-            "  sz_dumper v3.0.0-beta - External STALZONE JVM Dumper (Dual-Mode)\n"
+            "  sz_dumper v3.1.0 - External STALZONE JVM Dumper (Dual-Mode)\n"
             "====================================================================\n"
             "  [1] Standard (Local PC / ReadProcessMemory)\n"
             "  [2] DMA      (2nd PC / Universal FPGA & LeechCore Boards) [%s]\n"
@@ -570,7 +596,9 @@ int main(int argc, char** argv) {
     }
 
     std::printf("[proc] attached pid=%u path=%s\n", proc.Pid(), proc.ProcessPath().c_str());
+    std::string jvmFullPath;
     if (auto jvm = proc.FindModule("jvm.dll")) {
+        jvmFullPath = jvm->fullPath;
         std::printf("[proc] jvm.dll base=0x%llX size=0x%zX (.text=0x%llX..0x%llX .rdata=0x%llX..0x%llX)\n",
                     static_cast<unsigned long long>(jvm->base),
                     jvm->imageSize,
@@ -589,6 +617,7 @@ int main(int argc, char** argv) {
     opts.outTextPath = ResolveExeRelative(opts.outTextPath);
     opts.outHppPath = ResolveExeRelative(opts.outHppPath);
     opts.outStringsPath = ResolveExeRelative(opts.outStringsPath);
+    opts.dumpClassesDir = ResolveExeRelative(opts.dumpClassesDir);
     opts.collectCachePath = ResolveExeRelative(opts.collectCachePath);
 
     szd::RemoteEmulator emu(proc);
@@ -704,7 +733,17 @@ int main(int argc, char** argv) {
             std::printf("\n[method] %s.%s%s (span=%u nmethod=0x%llX)\n",
                         cls->internalName.c_str(), m.name.c_str(), m.descriptor.c_str(),
                         m.codeSpan, static_cast<unsigned long long>(m.nmethodVa));
-            for (const auto& ins : decoder.Decode(m, cpData)) {
+            if (!opts.disasmMethod.empty() && !m.bytecodes.empty()) {
+                std::printf("  [raw %zu]:", m.bytecodes.size());
+                for (std::size_t ri = 0; ri < m.bytecodes.size() && ri < 256; ++ri) {
+                    std::printf(" %02X", m.bytecodes[ri]);
+                }
+                std::printf("\n");
+            }
+            const auto decInsns = decoder.Decode(m, cpData);
+            std::uint32_t maxEndPc = 0;
+            for (const auto& ins : decInsns) {
+                if (ins.pc + ins.length > maxEndPc) maxEndPc = ins.pc + ins.length;
                 std::printf("  pc=%-3u raw=0x%02X std=0x%02X num=%d int=%d flt=%.4g",
                             ins.pc, ins.rawOp, ins.stdOp, ins.isNumericConst ? 1 : 0, ins.intVal, ins.floatVal);
                 if (ins.memberRef.valid) {
@@ -716,6 +755,13 @@ int main(int argc, char** argv) {
                     for (std::size_t ci = 0; ci < ins.switchCases.size() && ci < 20; ++ci) {
                         std::printf(" [%d->%d]", ins.switchCases[ci].first, ins.switchCases[ci].second);
                     }
+                }
+                std::printf("\n");
+            }
+            if (!m.bytecodes.empty() && maxEndPc < m.bytecodes.size()) {
+                std::printf("  [stopped at pc=%u / %zu] next bytes:", maxEndPc, m.bytecodes.size());
+                for (std::size_t k = maxEndPc; k < m.bytecodes.size() && k < maxEndPc + 16; ++k) {
+                    std::printf(" %02X", m.bytecodes[k]);
                 }
                 std::printf("\n");
             }
@@ -732,10 +778,15 @@ int main(int argc, char** argv) {
 
     szd::StalzoneResolvedMap resolved{};
     {
-        std::string lp = proc.ProcessPath();
-        for (char& ch : lp) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        if (lp.find("bin_global") != std::string::npos) resolved.clientEdition = "global";
-        else if (lp.find("bin_ru") != std::string::npos) resolved.clientEdition = "ru";
+        auto detectEdition = [](std::string p) -> std::string {
+            for (char& ch : p) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (p.find("bin_global") != std::string::npos) return "global";
+            if (p.find("bin_ru") != std::string::npos) return "ru";
+            return {};
+        };
+        std::string ed = detectEdition(proc.ProcessPath());
+        if (ed.empty()) ed = detectEdition(jvmFullPath);
+        if (!ed.empty()) resolved.clientEdition = ed;
     }
     if (opts.collect) {
         std::printf("[collect] Watching live ClassLoaderDataGraph for %u s...\n", opts.collectSec);
@@ -768,11 +819,23 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (opts.dumpStrings) {
+    if (!opts.noReport && opts.dumpStrings) {
         if (resolver.WriteStringTableFile(opts.outStringsPath, resolved)) {
             std::printf("[out] wrote %s (%zu strings)\n", opts.outStringsPath.c_str(), resolved.stringTable.size());
         } else {
             std::fprintf(stderr, "[out] failed to write string table to %s\n", opts.outStringsPath.c_str());
+        }
+    }
+
+    if (!opts.noReport && opts.dumpClasses) {
+        szd::ClassDumpOptions cdOpts{};
+        cdOpts.outputDir = opts.dumpClassesDir;
+        cdOpts.filterSubstr = opts.dumpClassesFilter;
+        cdOpts.includeLibraries = opts.dumpAllClasses;
+        cdOpts.decodeMethods = true;
+        szd::ClassDumpSummary cdSum{};
+        if (!szd::ClassExporter::ExportAll(rt, layout, &resolved, cdOpts, cdSum, opts.verbose)) {
+            std::fprintf(stderr, "[classes-dump] failed to export classes to %s\n", cdOpts.outputDir.c_str());
         }
     }
 

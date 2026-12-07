@@ -285,6 +285,8 @@ public:
 
         out = JvmLayout{};
         out.jvmSha256 = proc_.ComputeModuleFileSha256(jvm_);
+        out.jvmPeId = proc_.ComputeModulePeFingerprint(jvm_);
+        if (out.jvmSha256.empty()) out.jvmSha256 = out.jvmPeId;
         out.version = 4;
         out.narrowShift = narrowShift_;
         out.klassNext = kNextOff_;
@@ -1724,23 +1726,27 @@ private:
             }
         }
 
-        // Method entry points & nmethod* (best-effort)
+        // Method entry points & nmethod* (deterministic across both cold and long-running JVMs)
         outMethodI2iOff = 0;
         outMethodInterpOff = 0;
         outMethodCompOff = 0;
         outMethodCodeOff = 0;
         {
-            std::vector<std::uintptr_t> linked;
+            std::vector<std::uintptr_t> uncompiled, compiled;
             for (std::uintptr_t m : sampleMethods) {
                 std::size_t codeWords = 0;
                 for (std::uint32_t o = 8; o < 0x60; o += 8) {
+                    if (o == outMethodCmOff || o == (outMethodFlagsOff & ~7U)) continue;
                     const auto v = proc_.Read<std::uintptr_t>(m + o, true).value_or(0);
                     if (IsExecutableVa(v)) ++codeWords;
                 }
-                if (codeWords >= 3) linked.push_back(m);
-                if (linked.size() >= 180) break;
+                if (codeWords == 3 && uncompiled.size() < 120) uncompiled.push_back(m);
+                else if (codeWords >= 4 && compiled.size() < 120) compiled.push_back(m);
+                if (uncompiled.size() >= 120 && compiled.size() >= 120) break;
             }
-            if (linked.size() >= 30) {
+            std::vector<std::uintptr_t> linked = uncompiled;
+            linked.insert(linked.end(), compiled.begin(), compiled.end());
+            if (linked.size() >= 20) {
                 std::vector<std::uint32_t> codeOffs;
                 std::unordered_map<std::uint32_t, std::size_t> distinctVals;
                 for (std::uint32_t o = 8; o < 0x60; o += 8) {
@@ -1758,43 +1764,61 @@ private:
                     }
                 }
                 if (codeOffs.size() >= 3) {
-                    auto minIt = std::min_element(distinctVals.begin(), distinctVals.end(), [](const auto& a, const auto& b) {
-                        return a.second < b.second;
+                    // Identify _i2i_entry (fewest distinct addresses across compiled+uncompiled), then _from_interpreted_entry
+                    auto minIt = std::min_element(codeOffs.begin(), codeOffs.end(), [&](std::uint32_t a, std::uint32_t b) {
+                        return distinctVals[a] < distinctVals[b];
                     });
-                    if (minIt->second <= 64) {
-                        outMethodI2iOff = minIt->first;
+                    if (distinctVals[*minIt] <= 64) {
+                        outMethodI2iOff = *minIt;
+                        const auto& interpProbe = !uncompiled.empty() ? uncompiled : linked;
+                        std::size_t bestSame = 0;
                         for (std::uint32_t o : codeOffs) {
                             if (o == outMethodI2iOff) continue;
                             std::size_t same = 0;
-                            for (std::uintptr_t m : linked) {
+                            for (std::uintptr_t m : interpProbe) {
                                 if (proc_.Read<std::uintptr_t>(m + o, true).value_or(0) ==
                                     proc_.Read<std::uintptr_t>(m + outMethodI2iOff, true).value_or(1)) {
                                     ++same;
                                 }
                             }
-                            if (same * 2 >= linked.size() && outMethodInterpOff == 0) outMethodInterpOff = o;
-                            else if (same == 0 && outMethodCompOff == 0) outMethodCompOff = o;
+                            if (same > bestSame) {
+                                bestSame = same;
+                                outMethodInterpOff = o;
+                            }
                         }
-                        if (outMethodCompOff != 0 && outMethodInterpOff != 0) {
-                            for (std::uint32_t o = 8; o < 0x60; o += 8) {
-                                if (o == outMethodCmOff || o == outMethodI2iOff ||
-                                    o == outMethodInterpOff || o == outMethodCompOff) continue;
+                        // Fallback if every sampled method was compiled (zero uncompiled methods in entire JVM):
+                        // _from_compiled_entry is the slot inside (nmethod, nmethod + 0x10000); the remaining allExec slot is _from_interpreted_entry.
+                        for (std::uint32_t oComp : codeOffs) {
+                            if (oComp == outMethodI2iOff || oComp == outMethodInterpOff) continue;
+                            for (std::uint32_t oCode = 8; oCode < 0x60; oCode += 8) {
+                                if (oCode == outMethodCmOff || oCode == (outMethodFlagsOff & ~7U) ||
+                                    std::find(codeOffs.begin(), codeOffs.end(), oCode) != codeOffs.end()) {
+                                    continue;
+                                }
                                 std::size_t nonZero = 0;
                                 bool ok = true;
                                 for (std::uintptr_t m : linked) {
-                                    const auto v = proc_.Read<std::uintptr_t>(m + o, true).value_or(0);
-                                    if (v == 0) continue;
-                                    const auto comp = proc_.Read<std::uintptr_t>(m + outMethodCompOff, true).value_or(0);
-                                    const auto interp = proc_.Read<std::uintptr_t>(m + outMethodInterpOff, true).value_or(0);
-                                    const auto i2i = proc_.Read<std::uintptr_t>(m + outMethodI2iOff, true).value_or(0);
-                                    if (!(v < comp && comp - v < 0x10000ULL && interp != i2i)) {
+                                    const auto codePtr = proc_.Read<std::uintptr_t>(m + oCode, true).value_or(0);
+                                    if (codePtr == 0) continue;
+                                    const auto comp = proc_.Read<std::uintptr_t>(m + oComp, true).value_or(0);
+                                    if (!(codePtr < comp && comp - codePtr < 0x10000ULL)) {
                                         ok = false;
                                         break;
                                     }
                                     ++nonZero;
                                 }
                                 if (ok && nonZero > 0) {
-                                    outMethodCodeOff = o;
+                                    outMethodCompOff = oComp;
+                                    outMethodCodeOff = oCode;
+                                    break;
+                                }
+                            }
+                            if (outMethodCodeOff != 0) break;
+                        }
+                        if (outMethodInterpOff == 0 && outMethodCompOff != 0) {
+                            for (std::uint32_t o : codeOffs) {
+                                if (o != outMethodI2iOff && o != outMethodCompOff) {
+                                    outMethodInterpOff = o;
                                     break;
                                 }
                             }
@@ -1827,11 +1851,12 @@ private:
 
 // Simple JSON serializer/deserializer for JvmLayout cache
 void SaveLayoutCache(const std::string& path, const JvmLayout& L) {
-    if (path.empty() || L.jvmSha256.empty()) return;
+    if (path.empty() || (L.jvmSha256.empty() && L.jvmPeId.empty())) return;
     std::ofstream out(path, std::ios::trunc);
     if (!out) return;
     out << "{\n"
         << "  \"jvm_sha256\": \"" << L.jvmSha256 << "\",\n"
+        << "  \"jvm_pe_id\": \"" << L.jvmPeId << "\",\n"
         << "  \"version\": " << L.version << ",\n"
         << "  \"narrow_shift\": " << L.narrowShift << ",\n"
         << "  \"klass_next\": " << L.klassNext << ",\n"
@@ -1884,8 +1909,13 @@ void SaveLayoutCache(const std::string& path, const JvmLayout& L) {
         << "}\n";
 }
 
-bool TryLoadLayoutCache(const std::string& path, const std::string& expectedSha, JvmLayout& out) {
-    if (path.empty() || expectedSha.empty()) return false;
+bool TryLoadLayoutCache(
+    const std::string& path,
+    const std::string& expectedSha,
+    const std::string& expectedPeId,
+    JvmLayout& out
+) {
+    if (path.empty() || (expectedSha.empty() && expectedPeId.empty())) return false;
     std::ifstream in(path);
     if (!in) return false;
     std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -1916,9 +1946,15 @@ bool TryLoadLayoutCache(const std::string& path, const std::string& expectedSha,
         dst = static_cast<std::uint64_t>(val);
         return true;
     };
-    if (getStr("jvm_sha256") != expectedSha) return false;
+    const std::string cachedSha = getStr("jvm_sha256");
+    const std::string cachedPeId = getStr("jvm_pe_id");
+    const bool peMatch = !expectedPeId.empty() && !cachedPeId.empty() && (cachedPeId == expectedPeId);
+    const bool shaMatch = !expectedSha.empty() && !cachedSha.empty() && (cachedSha == expectedSha);
+    const bool crossMatch = !expectedPeId.empty() && !cachedSha.empty() && (cachedSha == expectedPeId);
+    if (!peMatch && !shaMatch && !crossMatch) return false;
     out = JvmLayout{};
-    out.jvmSha256 = expectedSha;
+    out.jvmSha256 = !expectedSha.empty() ? expectedSha : cachedSha;
+    out.jvmPeId = !expectedPeId.empty() ? expectedPeId : cachedPeId;
     std::uint64_t csStart = 0;
     bool ok = getU32("version", out.version) && out.version == 4 &&
         getU32("narrow_shift", out.narrowShift) &&
@@ -1992,11 +2028,17 @@ bool DiscoverJvmLayout(
     }
 
     const std::string sha = proc.ComputeModuleFileSha256(*jvmOpt);
-    if (allowCache && !sha.empty()) {
+    const std::string peId = proc.ComputeModulePeFingerprint(*jvmOpt);
+    if (allowCache && (!sha.empty() || !peId.empty())) {
         JvmLayout cached{};
-        if (TryLoadLayoutCache(cachePath, sha, cached)) {
+        if (TryLoadLayoutCache(cachePath, sha, peId, cached)) {
             if (verbose) {
-                std::printf("[LAYOUT] Loaded cached HotSpot layout for jvm.dll SHA-256=%s\n", sha.c_str());
+                std::printf("[LAYOUT] Loaded cached HotSpot layout for jvm.dll SHA-256=%s\n",
+                            (!sha.empty() ? sha : peId).c_str());
+            }
+            if (cached.jvmPeId.empty() && !peId.empty()) {
+                cached.jvmPeId = peId;
+                SaveLayoutCache(cachePath, cached);
             }
             outLayout = std::move(cached);
             return true;

@@ -459,12 +459,21 @@ bool RemoteEmulator::EmulateJitMethod(
     std::uint64_t rsp = kStackTop;
     std::uint64_t rdxVal = static_cast<std::uint64_t>(rdx);
     std::uint64_t r12Val = static_cast<std::uint64_t>(r12Base);
+    if (tebs_.empty()) {
+        tebs_ = proc_.EnumerateThreadTebs();
+    }
+    const std::uint64_t gsBase = workingTeb_ != 0
+        ? static_cast<std::uint64_t>(workingTeb_)
+        : (tebs_.empty() ? 0ULL : static_cast<std::uint64_t>(tebs_.front()));
     uc_reg_write(uc_, UC_X86_REG_RFLAGS, &rflags);
     uc_reg_write(uc_, UC_X86_REG_RSP, &rsp);
     uc_reg_write(uc_, UC_X86_REG_RDX, &rdxVal);
     uc_reg_write(uc_, UC_X86_REG_R8, &r8);
     uc_reg_write(uc_, UC_X86_REG_R9, &r9);
     uc_reg_write(uc_, UC_X86_REG_R12, &r12Val);
+    if (gsBase != 0) {
+        uc_reg_write(uc_, UC_X86_REG_GS_BASE, &gsBase);
+    }
 
     std::uint8_t xmmBuf[16]{};
     std::memcpy(xmmBuf, &xmm0Bits, sizeof(xmm0Bits));

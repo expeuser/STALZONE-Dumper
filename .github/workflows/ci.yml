@@ -1,0 +1,22 @@
+name: CI Build & Tests
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build -A x64 -DSZ_BUILD_TESTS=ON
+
+      - name: Build Release
+        run: cmake --build build --config Release -j 4
+
+      - name: Run Unit Tests
+        run: ctest --test-dir build -C Release --output-on-failure

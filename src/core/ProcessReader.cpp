@@ -101,7 +101,7 @@ std::string ProcessReader::ProcessPath() const {
 
 bool ProcessReader::AttachByName(std::string_view processName, std::string& outError) {
     if (mode_ == AccessMode::DmaFpga) {
-        pageCache_.clear();
+        ClearPageCache();
         if (!dma_) {
             outError = "DMA backend is not connected.";
             return false;
@@ -140,7 +140,7 @@ bool ProcessReader::AttachByName(std::string_view processName, std::string& outE
 
 bool ProcessReader::AttachAutoStalzone(std::string& outError) {
     if (mode_ == AccessMode::DmaFpga) {
-        pageCache_.clear();
+        ClearPageCache();
         if (!dma_) {
             outError = "DMA backend is not connected.";
             return false;
@@ -197,7 +197,7 @@ bool ProcessReader::AttachAutoStalzone(std::string& outError) {
 
 bool ProcessReader::AttachByPid(std::uint32_t pid, std::string& outError) {
     if (mode_ == AccessMode::DmaFpga) {
-        pageCache_.clear();
+        ClearPageCache();
         if (!dma_) {
             outError = "DMA backend is not connected.";
             return false;
@@ -229,7 +229,25 @@ void ProcessReader::Detach() noexcept {
     process_.Reset();
     pid_ = 0;
     processPath_.clear();
-    pageCache_.clear();
+    ClearPageCache();
+}
+
+void ProcessReader::CachePageStore(std::uintptr_t pageBase, const std::uint8_t bytes[4096]) const {
+    if (auto it = pageCache_.find(pageBase); it != pageCache_.end()) {
+        std::memcpy(it->second.bytes, bytes, 4096);
+        cacheOrder_.splice(cacheOrder_.begin(), cacheOrder_, it->second.orderIt);
+        return;
+    }
+    while (pageCache_.size() >= kMaxCachedPages && !cacheOrder_.empty()) {
+        const std::uintptr_t oldest = cacheOrder_.back();
+        cacheOrder_.pop_back();
+        pageCache_.erase(oldest);
+    }
+    cacheOrder_.push_front(pageBase);
+    CachedPage cp{};
+    std::memcpy(cp.bytes, bytes, 4096);
+    cp.orderIt = cacheOrder_.begin();
+    pageCache_.emplace(pageBase, std::move(cp));
 }
 
 void ProcessReader::PrefetchRange(std::uintptr_t va, std::size_t size) const {
@@ -250,12 +268,9 @@ void ProcessReader::PrefetchRange(std::uintptr_t va, std::size_t size) const {
     std::vector<bool> valid;
     dma_->ReadPagesScatter(missing, pages, valid, false);
     for (std::size_t i = 0; i < missing.size(); ++i) {
-        CachedPage cp{};
-        cp.valid = valid[i];
         if (valid[i] && pages[i].size() == 4096) {
-            std::memcpy(cp.bytes, pages[i].data(), 4096);
+            CachePageStore(missing[i], pages[i].data());
         }
-        pageCache_.emplace(missing[i], cp);
     }
 }
 
@@ -280,37 +295,29 @@ bool ProcessReader::ReadPage(std::uintptr_t pageAlignedVa, std::uint8_t outPage[
     const std::uintptr_t base = pageAlignedVa & ~0xFFFULL;
     auto it = pageCache_.find(base);
     if (it != pageCache_.end()) {
-        if (!it->second.valid) {
-            return false;
-        }
+        cacheOrder_.splice(cacheOrder_.begin(), cacheOrder_, it->second.orderIt);
         std::memcpy(outPage, it->second.bytes, 4096);
         return true;
     }
 
-    CachedPage cp{};
+    std::uint8_t buf[4096]{};
     if (mode_ == AccessMode::DmaFpga) {
-        if (dma_ != nullptr && IsValidUserPtr(base) && dma_->ReadRaw(base, cp.bytes, 4096, false)) {
-            cp.valid = true;
-            pageCache_.emplace(base, cp);
-            std::memcpy(outPage, cp.bytes, 4096);
+        if (dma_ != nullptr && IsValidUserPtr(base) && dma_->ReadRaw(base, buf, 4096, false)) {
+            CachePageStore(base, buf);
+            std::memcpy(outPage, buf, 4096);
             return true;
         }
-        cp.valid = false;
-        pageCache_.emplace(base, cp);
         return false;
     }
     SIZE_T bytesRead = 0;
     if (process_.IsValid() && IsValidUserPtr(base) &&
-        ReadProcessMemory(process_.Get(), reinterpret_cast<LPCVOID>(base), cp.bytes, 4096, &bytesRead) != FALSE &&
+        ReadProcessMemory(process_.Get(), reinterpret_cast<LPCVOID>(base), buf, 4096, &bytesRead) != FALSE &&
         bytesRead == 4096) {
-        cp.valid = true;
-        pageCache_.emplace(base, cp);
-        std::memcpy(outPage, cp.bytes, 4096);
+        CachePageStore(base, buf);
+        std::memcpy(outPage, buf, 4096);
         return true;
     }
 
-    cp.valid = false;
-    pageCache_.emplace(base, cp);
     return false;
 }
 
@@ -549,6 +556,73 @@ std::string ProcessReader::ComputeModuleFileSha256(const RemoteModuleInfo& mod) 
     while (ReadFile(file.Get(), buf.data(), static_cast<DWORD>(buf.size()), &bytesRead, nullptr) != FALSE && bytesRead > 0) {
         BCryptHashData(hHash, buf.data(), bytesRead, 0);
     }
+    BCryptFinishHash(hHash, digest, 32, 0);
+    BCryptDestroyHash(hHash);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (std::uint8_t b : digest) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0xF]);
+    }
+    return out;
+}
+
+std::string ProcessReader::ComputeModulePeFingerprint(const RemoteModuleInfo& mod) const {
+    if (mode_ == AccessMode::DmaFpga) {
+        return dma_ ? dma_->ComputeModuleDigestSha256(mod) : std::string{};
+    }
+    if (mod.base == 0) {
+        return {};
+    }
+    IMAGE_DOS_HEADER dos{};
+    if (!ReadRaw(mod.base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0) {
+        return {};
+    }
+    const std::uintptr_t ntVa = mod.base + static_cast<std::uintptr_t>(dos.e_lfanew);
+    IMAGE_NT_HEADERS64 nt{};
+    if (!ReadRaw(ntVa, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE) {
+        return {};
+    }
+    std::vector<std::uint8_t> fingerprint;
+    auto pushVal = [&](const void* p, std::size_t sz) {
+        const auto* b = static_cast<const std::uint8_t*>(p);
+        fingerprint.insert(fingerprint.end(), b, b + sz);
+    };
+    const char tag[] = "SZDMA-PE-ID-V1";
+    pushVal(tag, sizeof(tag));
+    pushVal(&nt.FileHeader.Machine, sizeof(nt.FileHeader.Machine));
+    pushVal(&nt.FileHeader.NumberOfSections, sizeof(nt.FileHeader.NumberOfSections));
+    pushVal(&nt.FileHeader.TimeDateStamp, sizeof(nt.FileHeader.TimeDateStamp));
+    pushVal(&nt.OptionalHeader.SizeOfCode, sizeof(nt.OptionalHeader.SizeOfCode));
+    pushVal(&nt.OptionalHeader.AddressOfEntryPoint, sizeof(nt.OptionalHeader.AddressOfEntryPoint));
+    pushVal(&nt.OptionalHeader.SizeOfImage, sizeof(nt.OptionalHeader.SizeOfImage));
+    pushVal(&nt.OptionalHeader.CheckSum, sizeof(nt.OptionalHeader.CheckSum));
+
+    const WORD nSec = (std::min<WORD>)(nt.FileHeader.NumberOfSections, 64);
+    const std::uintptr_t secVa = ntVa + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + nt.FileHeader.SizeOfOptionalHeader;
+    std::vector<IMAGE_SECTION_HEADER> secs(nSec);
+    if (nSec > 0 && ReadRaw(secVa, secs.data(), nSec * sizeof(IMAGE_SECTION_HEADER))) {
+        pushVal(secs.data(), secs.size() * sizeof(IMAGE_SECTION_HEADER));
+    }
+
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) {
+        return {};
+    }
+    DWORD hashObjLen = 0;
+    DWORD cbData = 0;
+    BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&hashObjLen), sizeof(DWORD), &cbData, 0);
+    std::vector<std::uint8_t> hashObj(hashObjLen);
+    std::uint8_t digest[32]{};
+    if (BCryptCreateHash(hAlg, &hHash, hashObj.data(), hashObjLen, nullptr, 0, 0) < 0) {
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        return {};
+    }
+    BCryptHashData(hHash, fingerprint.data(), static_cast<ULONG>(fingerprint.size()), 0);
     BCryptFinishHash(hHash, digest, 32, 0);
     BCryptDestroyHash(hHash);
     BCryptCloseAlgorithmProvider(hAlg, 0);

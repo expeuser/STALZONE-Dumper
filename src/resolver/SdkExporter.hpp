@@ -5,6 +5,7 @@
 #include "resolver/StalzoneResolver.hpp"
 
 #include <cstdint>
+#include <iosfwd>
 #include <string>
 
 namespace szd {
@@ -30,6 +31,12 @@ public:
 
     static bool WriteCppSdkHeader(
         const std::string& path,
+        const JvmLayout& layout,
+        const StalzoneResolvedMap& map
+    );
+
+    static void WriteSharedSdkBody(
+        std::ostream& out,
         const JvmLayout& layout,
         const StalzoneResolvedMap& map
     );

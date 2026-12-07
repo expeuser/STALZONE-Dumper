@@ -408,8 +408,18 @@ bool SdkExporter::WriteCppSdkHeader(
         << "#include <array>\n"
         << "#include <bit>\n"
         << "#include <cstddef>\n"
-        << "#include <cstdint>\n\n"
-        << "namespace sz_sdk {\n\n"
+        << "#include <cstdint>\n\n";
+
+    WriteSharedSdkBody(out, L, map);
+    return true;
+}
+
+void SdkExporter::WriteSharedSdkBody(
+    std::ostream& out,
+    const JvmLayout& L,
+    const StalzoneResolvedMap& map
+) {
+    out << "namespace sz_sdk {\n\n"
         << "inline constexpr std::uint32_t kUnsetOffset = 0xFFFFFFFFU;\n"
         << "inline constexpr const char* kClientEdition = \"" << JsonEscape(map.clientEdition) << "\";\n\n"
         << "namespace jvm {\n"
@@ -432,7 +442,13 @@ bool SdkExporter::WriteCppSdkHeader(
     out << "namespace fields {\n";
     for (const auto& [role, f] : map.sdkFields) {
         const std::string id = SanitizeCppIdent(role);
+        out << "inline constexpr const char* " << id << "_owner  = \"" << JsonEscape(f.ownerClass) << "\";\n";
+        out << "inline constexpr const char* " << id << "_name   = \"" << JsonEscape(f.viaHolder ? f.holderFieldName : f.name) << "\";\n";
+        out << "inline constexpr const char* " << id << "_desc   = \"" << JsonEscape(f.descriptor) << "\";\n";
+        out << "inline constexpr bool        " << id << "_static = " << (f.isStatic ? "true" : "false") << ";\n";
         if (f.viaHolder) {
+            out << "inline constexpr const char* " << id << "_holder_class = \"" << JsonEscape(f.holderClass) << "\";\n";
+            out << "inline constexpr const char* " << id << "_inner_name   = \"" << JsonEscape(f.innerFieldName) << "\";\n";
             out << "inline constexpr std::uint32_t " << id << "_holder_off = 0x" << std::hex << f.holderFieldOffset
                 << "U; // " << f.ownerClass << "." << f.holderFieldName << " (" << f.source << ")\n";
             out << "inline constexpr std::uint32_t " << id << "_inner_off  = 0x" << f.innerFieldOffset
@@ -472,18 +488,19 @@ bool SdkExporter::WriteCppSdkHeader(
         << "    for (std::size_t idx = 0; idx < count; ++idx) {\n"
         << "        const auto& ins = insns[idx];\n"
         << "        switch (ins.op) {\n"
-        << "        case CodecOp::Value:  st[sp++] = narrow ? widen(low32(rawBits)) : rawBits; break;\n"
-        << "        case CodecOp::Key:    st[sp++] = widen(static_cast<std::uint32_t>(keyVal)); break;\n"
+        << "        case CodecOp::Value:  if (sp >= 64) return rawBits; st[sp++] = narrow ? widen(low32(rawBits)) : rawBits; break;\n"
+        << "        case CodecOp::Key:    if (sp >= 64) return rawBits; st[sp++] = widen(static_cast<std::uint32_t>(keyVal)); break;\n"
         << "        case CodecOp::IConst:\n"
-        << "        case CodecOp::LConst: st[sp++] = static_cast<std::uint64_t>(ins.operand); break;\n"
-        << "        case CodecOp::INeg:   st[sp - 1] = widen(0U - low32(st[sp - 1])); break;\n"
-        << "        case CodecOp::LNeg:   st[sp - 1] = 0ULL - st[sp - 1]; break;\n"
-        << "        case CodecOp::I2L:    break;\n"
-        << "        case CodecOp::L2I:    st[sp - 1] = widen(low32(st[sp - 1])); break;\n"
-        << "        case CodecOp::I2B:    st[sp - 1] = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int8_t>(st[sp - 1] & 0xFFU))); break;\n"
-        << "        case CodecOp::I2C:    st[sp - 1] = st[sp - 1] & 0xFFFFULL; break;\n"
-        << "        case CodecOp::I2S:    st[sp - 1] = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int16_t>(st[sp - 1] & 0xFFFFU))); break;\n"
+        << "        case CodecOp::LConst: if (sp >= 64) return rawBits; st[sp++] = static_cast<std::uint64_t>(ins.operand); break;\n"
+        << "        case CodecOp::INeg:   if (sp < 1) return rawBits; st[sp - 1] = widen(0U - low32(st[sp - 1])); break;\n"
+        << "        case CodecOp::LNeg:   if (sp < 1) return rawBits; st[sp - 1] = 0ULL - st[sp - 1]; break;\n"
+        << "        case CodecOp::I2L:    if (sp < 1) return rawBits; break;\n"
+        << "        case CodecOp::L2I:    if (sp < 1) return rawBits; st[sp - 1] = widen(low32(st[sp - 1])); break;\n"
+        << "        case CodecOp::I2B:    if (sp < 1) return rawBits; st[sp - 1] = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int8_t>(st[sp - 1] & 0xFFU))); break;\n"
+        << "        case CodecOp::I2C:    if (sp < 1) return rawBits; st[sp - 1] = st[sp - 1] & 0xFFFFULL; break;\n"
+        << "        case CodecOp::I2S:    if (sp < 1) return rawBits; st[sp - 1] = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int16_t>(st[sp - 1] & 0xFFFFU))); break;\n"
         << "        default: {\n"
+        << "            if (sp < 2) return rawBits;\n"
         << "            const std::uint64_t b = st[--sp];\n"
         << "            const std::uint64_t a = st[sp - 1];\n"
         << "            const std::uint32_t ia = low32(a), ib = low32(b);\n"
@@ -723,7 +740,6 @@ bool SdkExporter::WriteCppSdkHeader(
     }
     out << "}};\n} // namespace world\n\n"
         << "} // namespace sz_sdk\n";
-    return true;
 }
 
 std::size_t SdkExporter::RunLiveCollector(

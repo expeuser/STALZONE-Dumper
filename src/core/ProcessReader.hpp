@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -121,7 +122,10 @@ public:
     [[nodiscard]] std::uint32_t Pid() const noexcept;
     [[nodiscard]] std::string ProcessPath() const;
 
-    void ClearPageCache() noexcept { pageCache_.clear(); }
+    void ClearPageCache() noexcept {
+        pageCache_.clear();
+        cacheOrder_.clear();
+    }
     void PrefetchRange(std::uintptr_t va, std::size_t size) const;
 
     [[nodiscard]] bool ReadRaw(std::uintptr_t va, void* outBuf, std::size_t size) const;
@@ -143,8 +147,16 @@ public:
     [[nodiscard]] std::optional<MemoryRegionInfo> QueryRegionAt(std::uintptr_t va) const;
     [[nodiscard]] std::vector<std::uintptr_t> EnumerateThreadTebs() const;
     [[nodiscard]] std::string ComputeModuleFileSha256(const RemoteModuleInfo& mod) const;
+    [[nodiscard]] std::string ComputeModulePeFingerprint(const RemoteModuleInfo& mod) const;
+
+    // Test / diagnostic helper: current cached 4 KB page count.
+    [[nodiscard]] std::size_t CachedPageCount() const noexcept { return pageCache_.size(); }
 
 private:
+    static constexpr std::size_t kMaxCachedPages = 16384; // ~64 MB cap
+
+    void CachePageStore(std::uintptr_t pageBase, const std::uint8_t bytes[4096]) const;
+
     AccessMode mode_ = AccessMode::LocalRpm;
     std::unique_ptr<DmaBackend> dma_;
     UniqueHandle process_;
@@ -152,9 +164,10 @@ private:
     std::string processPath_;
 
     struct CachedPage {
-        bool valid = false;
         std::uint8_t bytes[4096]{};
+        std::list<std::uintptr_t>::iterator orderIt;
     };
+    mutable std::list<std::uintptr_t> cacheOrder_;
     mutable std::unordered_map<std::uintptr_t, CachedPage> pageCache_;
 };
 

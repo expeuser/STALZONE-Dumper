@@ -11,6 +11,7 @@ class RemoteEmulator;
 // Zero-hardcoded HotSpot runtime layout measured dynamically from live process invariants.
 struct JvmLayout {
     std::string jvmSha256;
+    std::string jvmPeId;
     std::uint32_t version = 4;
 
     std::uint32_t narrowShift = 3;

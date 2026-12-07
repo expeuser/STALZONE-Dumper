@@ -361,14 +361,6 @@ public:
 
     bool ResolveAll(StalzoneResolvedMap& outMap, bool verbose = true);
     void PrintSummary(const StalzoneResolvedMap& map) const;
-    bool WriteJsonReport(const std::string& path, const JvmLayout& layout, const StalzoneResolvedMap& map) const;
-    bool WriteTextReport(
-        const std::string& path,
-        std::uint32_t pid,
-        const std::string& processPath,
-        const JvmLayout& layout,
-        const StalzoneResolvedMap& map
-    );
     bool WriteStringTableFile(const std::string& path, const StalzoneResolvedMap& map) const;
     void WatchLiveLoop(const StalzoneResolvedMap& map) const;
 
