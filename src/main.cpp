@@ -1,5 +1,6 @@
 #include "core/ProcessReader.hpp"
 #include "core/DmaBackend.hpp"
+#include "common/StringUtil.hpp"
 #include "emu/RemoteEmulator.hpp"
 #include "jvm/JvmLayout.hpp"
 #include "jvm/JvmRuntime.hpp"
@@ -17,8 +18,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -61,6 +64,8 @@ struct CliOptions {
     std::string dumpClassesFilter;
     bool watch = false;
     bool verify = false;
+    bool diag = false;
+    std::string outDiagPath = "sz_diag.txt";
     bool collect = false;
     std::uint32_t collectSec = 5;
     std::string collectCachePath = "sz_collect_cache.txt";
@@ -85,7 +90,7 @@ void PauseIfOwnConsole() noexcept {
 
 void PrintHelp(const char* argv0) {
     std::printf(
-        "sz_dumper v3.1.0 - External Dual-Mode STALZONE JVM Dumper & Resolver (CLI)\n"
+        "sz_dumper v3.2.0 - External Dual-Mode STALZONE JVM Dumper & Resolver (CLI)\n"
         "Usage: %s [options]\n\n"
         "Access backend (dual-mode):\n"
         "  --rpm                 Standard local ReadProcessMemory mode (default with CLI flags)\n"
@@ -96,7 +101,7 @@ void PrintHelp(const char* argv0) {
         "  --device <arg>        Explicit LeechCore/MemProcFS device string (implies --dma)\n"
         "  --memmap <path|auto>  Physical memory map file (mmap.txt) or 'auto' for MemProcFS\n\n"
         "Target selection:\n"
-        "  --proc <name.exe>     Process name to attach (default: auto stalzonew.exe / stalzone.exe / jvm.dll)\n"
+        "  --proc <name.exe>     Process name to attach (default: auto stalzonew.exe / stalzone.exe / stalzoner.exe / jvm.dll)\n"
         "  --pid <pid>           Attach directly by decimal or hex PID\n\n"
         "Modes & inspection:\n"
         "  --classes [substr]    List all loaded classes across ClassLoaders (optional case-insensitive filter)\n"
@@ -112,6 +117,7 @@ void PrintHelp(const char* argv0) {
         "  --collect [sec]       Poll live ClassLoaders for dynamically/temporarily loaded classes (default: 5s)\n"
         "  --collect-cache <p>   Accumulated dynamic classes file (default: sz_collect_cache.txt)\n"
         "  --verify              Run live verification checks (XYZ/yaw/pitch/HP/World/Matrices) after resolving\n"
+        "  --diag [path]         Run environment/attach/JVM/decoder diagnostics (default: sz_diag.txt)\n"
         "  --watch               Live terminal watch loop for LocalPlayer/World/Entities/Matrices (Ctrl+C exits)\n\n"
         "Cache & output (relative paths resolve next to sz_dumper.exe):\n"
         "  --cache <path>        HotSpot layout cache JSON (default: jvm_layout_cache.json)\n"
@@ -244,6 +250,11 @@ bool ParseArgs(int argc, char** argv, CliOptions& opts, std::string& outErr) {
             opts.watch = true;
         } else if (arg == "--verify") {
             opts.verify = true;
+        } else if (arg == "--diag") {
+            opts.diag = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                opts.outDiagPath = argv[++i];
+            }
         } else if (arg == "--collect") {
             opts.collect = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
@@ -505,6 +516,160 @@ void PrintObjectInspection(szd::JvmRuntime& rt, std::uintptr_t objVa) {
     }
 }
 
+std::string RedactUserPath(std::string p) {
+    const std::string low = szd::ToLowerAscii(p);
+    const std::size_t pos = low.find("\\users\\");
+    if (pos != std::string::npos) {
+        const std::size_t start = pos + 7;
+        const std::size_t end = p.find_first_of("\\/", start);
+        if (end != std::string::npos) {
+            p.replace(start, end - start, "<user>");
+        }
+    }
+    return p;
+}
+
+bool IsCurrentProcessElevated() noexcept {
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) == FALSE) {
+        return false;
+    }
+    TOKEN_ELEVATION elev{};
+    DWORD sz = 0;
+    const BOOL ok = GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz);
+    CloseHandle(tok);
+    return ok != FALSE && elev.TokenIsElevated != 0;
+}
+
+int RunDiagnosticsMode(const CliOptions& opts) {
+    std::ostringstream rep;
+    auto logLine = [&](const std::string& line) {
+        std::printf("%s\n", line.c_str());
+        rep << line << "\n";
+    };
+
+    logLine("==================== sz_dumper v3.2.0 DIAGNOSTICS ====================");
+    logLine(std::string("ElevatedToken    : ") + (IsCurrentProcessElevated() ? "YES" : "NO"));
+    logLine(std::string("DmaRuntimeReady  : ") + (szd::IsDmaRuntimeAvailable() ? "YES" : "NO (DLLs missing)"));
+    logLine(std::string("RequestedBackend : ") + (opts.useDma ? ("DMA (" + opts.dmaDevice + ")") : "RPM (Local PC)"));
+
+    szd::ProcessReader proc;
+    std::string err;
+    if (opts.useDma) {
+        std::string resolvedMemmap;
+        if (!opts.dmaMemmap.empty()) {
+            resolvedMemmap = (opts.dmaMemmap == "auto" || opts.dmaMemmap == "AUTO")
+                                 ? opts.dmaMemmap
+                                 : ResolveExeRelative(opts.dmaMemmap);
+        }
+        if (!proc.EnableDmaMode(opts.dmaDevice, err, false, resolvedMemmap)) {
+            logLine("DmaConnect       : FAIL -> " + err);
+            if (!opts.noReport) {
+                std::ofstream out(ResolveExeRelative(opts.outDiagPath), std::ios::trunc);
+                if (out) out << rep.str();
+            }
+            return 2;
+        }
+        logLine("DmaConnect       : OK (" + proc.ModeLabel() + ")");
+    }
+
+    bool attached = false;
+    if (opts.pid != 0) attached = proc.AttachByPid(opts.pid, err);
+    else if (!opts.procName.empty()) attached = proc.AttachByName(opts.procName, err);
+    else attached = proc.AttachAutoStalzone(err);
+
+    if (!attached) {
+        logLine("ProcessAttach    : FAIL -> " + err);
+        if (!opts.noReport) {
+            std::ofstream out(ResolveExeRelative(opts.outDiagPath), std::ios::trunc);
+            if (out) out << rep.str();
+        }
+        return 2;
+    }
+
+    logLine("ProcessAttach    : OK pid=" + std::to_string(proc.Pid()) +
+            " path=" + RedactUserPath(proc.ProcessPath()));
+
+    const auto jvmOpt = proc.FindModule("jvm.dll");
+    if (!jvmOpt.has_value()) {
+        const auto ntdllOpt = proc.FindModule("ntdll.dll");
+        std::string reason = "jvm.dll not loaded in process";
+        if (!ntdllOpt.has_value()) {
+            reason += " (module enumeration failed - handle access may be stripped by anti-cheat/OS)";
+        } else {
+            std::uint16_t mz = 0;
+            if (!proc.ReadRaw(ntdllOpt->base, &mz, sizeof(mz)) || mz != IMAGE_DOS_SIGNATURE) {
+                reason += " (ntdll.dll enumerated, but ReadProcessMemory failed - handle rights stripped by protection)";
+            } else {
+                reason += " (target appears to be a native non-JVM build such as DX12 stalzoner.exe; sz_dumper requires the JVM client)";
+            }
+        }
+        logLine("JvmModule        : FAIL -> " + reason);
+        if (!opts.noReport) {
+            std::ofstream out(ResolveExeRelative(opts.outDiagPath), std::ios::trunc);
+            if (out) out << rep.str();
+        }
+        return 3;
+    }
+
+    const std::string sha = proc.ComputeModuleFileSha256(*jvmOpt);
+    const std::string peId = proc.ComputeModulePeFingerprint(*jvmOpt);
+    {
+        char buf[256]{};
+        std::snprintf(buf, sizeof(buf),
+            "JvmModule        : OK base=0x%llX size=0x%zX text=0x%llX..0x%llX rdata=0x%llX..0x%llX",
+            static_cast<unsigned long long>(jvmOpt->base), jvmOpt->imageSize,
+            static_cast<unsigned long long>(jvmOpt->textStart), static_cast<unsigned long long>(jvmOpt->textEnd),
+            static_cast<unsigned long long>(jvmOpt->rdataStart), static_cast<unsigned long long>(jvmOpt->rdataEnd));
+        logLine(buf);
+    }
+    logLine("JvmSha256        : " + (sha.empty() ? std::string("<unavailable>") : sha));
+    logLine("JvmPeFingerprint : " + (peId.empty() ? std::string("<unavailable>") : peId));
+
+    szd::RemoteEmulator emu(proc);
+    szd::JvmLayout layout{};
+    const std::string cachePath = ResolveExeRelative(opts.cachePath);
+    if (!szd::DiscoverJvmLayout(proc, emu, layout, err, cachePath, opts.allowCache, opts.verbose)) {
+        logLine("LayoutDiscovery  : FAIL -> " + err);
+        if (!opts.noReport) {
+            std::ofstream out(ResolveExeRelative(opts.outDiagPath), std::ios::trunc);
+            if (out) out << rep.str();
+        }
+        return 4;
+    }
+    logLine("LayoutDiscovery  : OK (shift=" + std::to_string(layout.narrowShift) +
+            ", field_stride=" + std::to_string(layout.fieldStride) +
+            ", klass_field_count=0x" + szd::HexStr(layout.klassFieldCount).substr(2) +
+            ", cm_code_off=0x" + szd::HexStr(layout.cmCodeOffset).substr(2) + ")");
+
+    szd::JvmRuntime rt(proc, emu, layout);
+    if (!rt.Initialize(err)) {
+        logLine("JvmRuntimeInit   : FAIL -> " + err);
+        if (!opts.noReport) {
+            std::ofstream out(ResolveExeRelative(opts.outDiagPath), std::ios::trunc);
+            if (out) out << rep.str();
+        }
+        return 5;
+    }
+    logLine("JvmRuntimeInit   : OK (classes=" + std::to_string(rt.Classes().size()) + ")");
+
+    szd::BytecodeDecoder decoder;
+    const bool decOk = decoder.Calibrate(rt);
+    logLine(std::string("BytecodeCalibrate: ") + (decOk ? "OK" : "FAIL") +
+            (decOk ? (decoder.IsUsingStandardOpcodes() ? " (standard JVM opcodes)" : " (STALZONE permuted opcodes)") : ""));
+    logLine("======================================================================");
+
+    if (!opts.noReport) {
+        const std::string diagPath = ResolveExeRelative(opts.outDiagPath);
+        std::ofstream out(diagPath, std::ios::trunc);
+        if (out) {
+            out << rep.str();
+            std::printf("[diag] wrote %s\n", diagPath.c_str());
+        }
+    }
+    return decOk ? 0 : 6;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -523,12 +688,18 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (opts.diag) {
+        const int rc = RunDiagnosticsMode(opts);
+        PauseIfOwnConsole();
+        return rc;
+    }
+
     // Bare launch in an interactive console offers a quick choice between Standard (RPM) and universal DMA.
     if (argc == 1 && !opts.modeExplicit && _isatty(_fileno(stdin)) != 0) {
         const bool dmaReady = szd::IsDmaRuntimeAvailable();
         std::printf(
             "====================================================================\n"
-            "  sz_dumper v3.1.0 - External STALZONE JVM Dumper (Dual-Mode)\n"
+            "  sz_dumper v3.2.0 - External STALZONE JVM Dumper (Dual-Mode)\n"
             "====================================================================\n"
             "  [1] Standard (Local PC / ReadProcessMemory)\n"
             "  [2] DMA      (2nd PC / Universal FPGA & LeechCore Boards) [%s]\n"
@@ -607,7 +778,17 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(jvm->rdataStart),
                     static_cast<unsigned long long>(jvm->rdataEnd));
     } else {
-        std::fprintf(stderr, "[proc] jvm.dll not loaded in target process\n");
+        const auto ntdllOpt = proc.FindModule("ntdll.dll");
+        if (!ntdllOpt.has_value()) {
+            std::fprintf(stderr, "[proc] jvm.dll not found and module enumeration failed (handle may be stripped by protection/EAC).\n");
+        } else {
+            std::uint16_t mz = 0;
+            if (!proc.ReadRaw(ntdllOpt->base, &mz, sizeof(mz)) || mz != IMAGE_DOS_SIGNATURE) {
+                std::fprintf(stderr, "[proc] jvm.dll not found and memory read failed (handle rights stripped by protection/EAC; use --dma from 2nd PC).\n");
+            } else {
+                std::fprintf(stderr, "[proc] jvm.dll not loaded in target process (native non-JVM build such as DX12 stalzoner.exe; sz_dumper requires the JVM client).\n");
+            }
+        }
         PauseIfOwnConsole();
         return 3;
     }

@@ -138,7 +138,6 @@ void JvmRuntime::IndexLoadedClass(LoadedClass cls) {
         byName_[name] = idx;
     } else {
         const auto& prev = classes_[it->second];
-        // Prefer SystemClassLoader > non-bootstrap dynamic loader > bootstrap
         const int prevRank = prev.isSystemLoader ? 3 : (!prev.isBootstrap ? 2 : 1);
         const int curRank = isSys ? 3 : (!isBoot ? 2 : 1);
         if (curRank > prevRank) {
@@ -155,6 +154,7 @@ bool JvmRuntime::Initialize(std::string& outError) {
     cpCache_.clear();
     cpDataCache_.clear();
     fieldsCache_.clear();
+    methodPtrsCache_.clear();
     methodsCache_.clear();
     methodsHaveBytecode_.clear();
     extraKlassNames_.clear();
@@ -169,50 +169,68 @@ bool JvmRuntime::Initialize(std::string& outError) {
     jvmRdataStart_ = jvmOpt->rdataStart;
     jvmRdataEnd_ = jvmOpt->rdataEnd;
 
-    // Locate compressed class space & java.lang.ClassLoader + java.lang.Object CLDs
     std::uintptr_t clKlass = 0;
     std::uintptr_t objKlass = 0;
-    const auto regions = proc_.QueryRegions(0, 1ULL << 35);
-    for (std::size_t i = 0; i < regions.size(); ++i) {
-        const auto& r = regions[i];
-        if (r.type != MEM_PRIVATE || r.allocBase != r.base) continue;
-        std::uintptr_t resEnd = r.End();
-        std::size_t j = i + 1;
-        while (j < regions.size() && regions[j].allocBase == r.allocBase) {
-            resEnd = regions[j].End();
-            ++j;
-        }
-        if ((resEnd - r.allocBase) != (1ULL << 30)) { i = j - 1; continue; }
-        if (L_.classSpaceStart == 0) L_.classSpaceStart = r.allocBase;
 
-        const auto& first = regions[i];
-        if (first.IsCommittedReadable()) {
-            const std::size_t readLen = (std::min<std::size_t>)(first.size, 1ULL << 20);
-            std::vector<std::uint8_t> buf(readLen);
-            if (proc_.ReadRaw(first.base, buf.data(), buf.size())) {
-                for (std::size_t off = 0; off + L_.klassMirror + 8 <= buf.size(); off += 8) {
-                    std::uint64_t vt = 0;
-                    std::memcpy(&vt, buf.data() + off, 8);
-                    if (vt < jvmRdataStart_ || vt >= jvmRdataEnd_) continue;
-                    std::int32_t lh = 0;
-                    std::memcpy(&lh, buf.data() + off + 8, 4);
-                    if (lh <= 0) continue;
-                    std::uint64_t mirror = 0;
-                    std::memcpy(&mirror, buf.data() + off + L_.klassMirror, 8);
-                    if (mirror == 0 || (mirror & 7ULL) != 0 || mirror >= (1ULL << 35)) continue;
-                    const auto back = proc_.Read<std::uint64_t>(mirror + L_.mirrorKlass, true);
-                    if (!back.has_value() || *back != first.base + off) continue;
-                    const auto nm = ReadMirrorName(static_cast<std::uintptr_t>(mirror));
-                    if (nm.has_value()) {
-                        if (*nm == "java.lang.ClassLoader") clKlass = first.base + off;
-                        else if (*nm == "java.lang.Object") objKlass = first.base + off;
-                    }
-                    if (clKlass != 0 && objKlass != 0) break;
-                }
+    auto scanRegionForBootAnchors = [&](const MemoryRegionInfo& first) {
+        if (!first.IsCommittedReadable() || first.size <= L_.klassMirror + 8) return;
+        const std::size_t readLen = (std::min<std::size_t>)(first.size, 2ULL << 20);
+        std::vector<std::uint8_t> buf(readLen);
+        if (!proc_.ReadRaw(first.base, buf.data(), buf.size())) return;
+        for (std::size_t off = 0; off + L_.klassMirror + 8 <= buf.size(); off += 8) {
+            std::uint64_t vt = 0;
+            std::memcpy(&vt, buf.data() + off, 8);
+            if (vt < jvmRdataStart_ || vt >= jvmRdataEnd_) continue;
+            std::int32_t lh = 0;
+            std::memcpy(&lh, buf.data() + off + 8, 4);
+            if (lh <= 0) continue;
+            std::uint64_t mirror = 0;
+            std::memcpy(&mirror, buf.data() + off + L_.klassMirror, 8);
+            if (mirror == 0 || (mirror & 7ULL) != 0 || mirror >= 0x00007FFFFFFFFFFFULL) continue;
+            const auto back = proc_.Read<std::uint64_t>(mirror + L_.mirrorKlass, true);
+            if (!back.has_value() || *back != first.base + off) continue;
+            const auto nm = ReadMirrorName(static_cast<std::uintptr_t>(mirror));
+            if (nm.has_value()) {
+                if (*nm == "java.lang.ClassLoader") clKlass = first.base + off;
+                else if (*nm == "java.lang.Object") objKlass = first.base + off;
             }
+            if (clKlass != 0 && objKlass != 0) break;
         }
-        i = j - 1;
-        if (clKlass != 0) break;
+    };
+
+    if (L_.classSpaceStart != 0) {
+        const auto knownRegions = proc_.QueryRegions(L_.classSpaceStart, L_.ClassSpaceEnd());
+        for (const auto& r : knownRegions) {
+            scanRegionForBootAnchors(r);
+            if (clKlass != 0 && objKlass != 0) break;
+        }
+    }
+
+    if (clKlass == 0) {
+        const auto regions = proc_.QueryRegions(0, 0x00007FFFFFFFFFFFULL);
+        for (std::size_t i = 0; i < regions.size(); ++i) {
+            const auto& r = regions[i];
+            if (r.type != MEM_PRIVATE || r.allocBase != r.base) continue;
+            std::uintptr_t resEnd = r.End();
+            std::size_t j = i + 1;
+            while (j < regions.size() && regions[j].allocBase == r.allocBase) {
+                resEnd = regions[j].End();
+                ++j;
+            }
+            const std::uintptr_t span = resEnd - r.allocBase;
+            if (span < 0x4000000ULL || span > 0x100000000ULL) { i = j - 1; continue; }
+
+            for (std::size_t k = i; k < j; ++k) {
+                scanRegionForBootAnchors(regions[k]);
+                if (clKlass != 0 && objKlass != 0) break;
+            }
+            if (clKlass != 0) {
+                L_.classSpaceStart = r.allocBase;
+                L_.classSpaceEnd = resEnd;
+                break;
+            }
+            i = j - 1;
+        }
     }
 
     if (clKlass == 0) {
@@ -245,15 +263,13 @@ std::size_t JvmRuntime::RefreshClasses(std::vector<LoadedClass>* outNewlyAdded) 
     if (outNewlyAdded != nullptr) outNewlyAdded->clear();
     if (jvmRdataStart_ == 0 || L_.classSpaceStart == 0) return 0;
 
-    // 1. Discover every committed Klass* across all ClassLoaders in 1GB compressed class space
-    //    AND collect every unique ClassLoaderData*.
-    std::unordered_map<std::uintptr_t, std::uintptr_t> discoveredKlasses; // klassVa -> cld
+    std::unordered_map<std::uintptr_t, std::uintptr_t> discoveredKlasses;
     std::unordered_set<std::uintptr_t> clds;
     if (sysCld_ != 0) clds.insert(sysCld_);
     if (bootCld_ != 0) clds.insert(bootCld_);
 
     const std::size_t minSpan = (std::max<std::size_t>)({ L_.klassMirror, L_.klassLoaderData, L_.klassNext, L_.klassArrayElement }) + 8;
-    const auto regions = proc_.QueryRegions(L_.classSpaceStart, L_.classSpaceStart + (1ULL << 30));
+    const auto regions = proc_.QueryRegions(L_.classSpaceStart, L_.ClassSpaceEnd());
     for (const auto& r : regions) {
         if (!r.IsCommittedReadable() || r.size < minSpan) continue;
         std::vector<std::uint8_t> buf(r.size);
@@ -268,19 +284,18 @@ std::size_t JvmRuntime::RefreshClasses(std::vector<LoadedClass>* outNewlyAdded) 
             if (lh == 0 || lh >= (1 << 20)) continue;
             std::uint64_t mirror = 0;
             std::memcpy(&mirror, buf.data() + off + L_.klassMirror, 8);
-            if (mirror == 0 || (mirror & 7ULL) != 0 || mirror >= (1ULL << 35)) continue;
+            if (mirror == 0 || (mirror & 7ULL) != 0 || mirror >= 0x00007FFFFFFFFFFFULL) continue;
             const auto back = proc_.Read<std::uint64_t>(mirror + L_.mirrorKlass, true);
             if (!back.has_value() || *back != r.base + off) continue;
 
             const std::uintptr_t kva = r.base + off;
             std::uintptr_t cld = 0;
             std::memcpy(&cld, buf.data() + off + L_.klassLoaderData, 8);
-            if (cld >= (1ULL << 20)) clds.insert(cld);
+            if (cld >= 0x10000ULL) clds.insert(cld);
             discoveredKlasses.emplace(kva, cld);
         }
     }
 
-    // 2. Also walk each ClassLoaderData::_klasses linked list in case a Klass lies outside committed chunk scan timing
     for (std::uintptr_t cld : clds) {
         const auto headOpt = proc_.Read<std::uintptr_t>(cld + L_.loaderDataClasses, false);
         if (!headOpt.has_value() || *headOpt == 0) continue;
@@ -296,7 +311,6 @@ std::size_t JvmRuntime::RefreshClasses(std::vector<LoadedClass>* outNewlyAdded) 
         }
     }
 
-    // 3. Collect newly discovered non-array and array Klasses
     struct PendingArray { std::uintptr_t kva; std::uintptr_t cld; std::uintptr_t elem; };
     std::vector<PendingArray> arrays;
     std::unordered_map<std::uintptr_t, std::uintptr_t> arrElemsAll;
@@ -499,73 +513,6 @@ bool JvmRuntime::IsSubclassOf(std::uintptr_t subKlass, std::uintptr_t baseKlass)
     return false;
 }
 
-std::optional<std::uintptr_t> JvmRuntime::GetConstantPool(std::uintptr_t klassVa) {
-    if (const auto it = cpCache_.find(klassVa); it != cpCache_.end()) {
-        return it->second;
-    }
-    const auto vtOpt = proc_.Read<std::uintptr_t>(klassVa, true);
-    if (!vtOpt.has_value() || *vtOpt == 0) return std::nullopt;
-    const auto entryOpt = proc_.Read<std::uintptr_t>(*vtOpt + 8ULL * L_.slotConstantPool, true);
-    if (!entryOpt.has_value() || *entryOpt == 0) return std::nullopt;
-
-    auto stop = [&](const Regs15& regs) -> std::optional<std::uintptr_t> {
-        for (std::uint64_t val : regs) {
-            if (val >= (1ULL << 35) && (val & 7ULL) == 0 && val != klassVa) {
-                const auto holder = proc_.Read<std::uintptr_t>(static_cast<std::uintptr_t>(val) + L_.cpHolder, true);
-                if (holder.has_value() && *holder == klassVa) {
-                    return static_cast<std::uintptr_t>(val);
-                }
-            }
-        }
-        return std::nullopt;
-    };
-
-    const auto pool = emu_.EmulateUntil(*entryOpt, klassVa, stop);
-    if (pool.has_value()) {
-        cpCache_[klassVa] = *pool;
-    }
-    return pool;
-}
-
-std::optional<std::string> JvmRuntime::ReadPoolSymbol(std::uintptr_t poolVa, std::uint16_t index) const {
-    const auto tagBaseOpt = proc_.Read<std::uintptr_t>(poolVa + L_.cpTags, true);
-    if (!tagBaseOpt.has_value() || *tagBaseOpt == 0) return std::nullopt;
-    const auto tagLenOpt = proc_.Read<std::uint32_t>(*tagBaseOpt, true);
-    if (!tagLenOpt.has_value() || index == 0 || index >= *tagLenOpt) return std::nullopt;
-    const auto tagByte = proc_.Read<std::uint8_t>(*tagBaseOpt + 4 + index, true);
-    if (!tagByte.has_value() || *tagByte != L_.cpUtf8Tag) return std::nullopt;
-
-    const auto symRawOpt = proc_.Read<std::uintptr_t>(poolVa + L_.cpSymbols + 8ULL * index, true);
-    if (!symRawOpt.has_value()) return std::nullopt;
-    const std::uintptr_t symVa = static_cast<std::uintptr_t>(*symRawOpt & ~1ULL);
-    const auto lenOpt = proc_.Read<std::uint16_t>(symVa, true);
-    if (!lenOpt.has_value() || *lenOpt > 0x4000U) return std::nullopt;
-    if (*lenOpt == 0) return std::string{};
-    std::string text(*lenOpt, '\0');
-    if (!proc_.ReadCached(symVa + L_.symbolHeader, text.data(), *lenOpt)) return std::nullopt;
-    return text;
-}
-
-std::vector<std::string> JvmRuntime::ReadConstantPoolStrings(std::uintptr_t klassVa) {
-    std::vector<std::string> out;
-    const auto poolOpt = GetConstantPool(klassVa);
-    if (!poolOpt.has_value()) return out;
-    const auto tagBaseOpt = proc_.Read<std::uintptr_t>(*poolOpt + L_.cpTags, true);
-    if (!tagBaseOpt.has_value() || *tagBaseOpt == 0) return out;
-    const auto lenOpt = proc_.Read<std::uint32_t>(*tagBaseOpt, true);
-    if (!lenOpt.has_value() || *lenOpt < 2 || *lenOpt > 0x10000U) return out;
-
-    std::vector<std::uint8_t> tags(*lenOpt);
-    if (!proc_.ReadCached(*tagBaseOpt + 4, tags.data(), tags.size())) return out;
-    for (std::uint32_t i = 1; i < *lenOpt; ++i) {
-        if (tags[i] != L_.cpUtf8Tag) continue;
-        if (const auto sym = ReadPoolSymbol(*poolOpt, static_cast<std::uint16_t>(i)); sym.has_value() && !sym->empty()) {
-            out.push_back(*sym);
-        }
-    }
-    return out;
-}
-
 std::vector<JavaField> JvmRuntime::ReadDeclaredFields(std::uintptr_t klassVa) {
     if (const auto it = fieldsCache_.find(klassVa); it != fieldsCache_.end()) {
         return it->second;
@@ -590,19 +537,19 @@ std::vector<JavaField> JvmRuntime::ReadDeclaredFields(std::uintptr_t klassVa) {
     if (!entryOpt.has_value() || *entryOpt == 0) return out;
 
     const std::uintptr_t csLo = L_.classSpaceStart;
-    const std::uintptr_t csHi = L_.classSpaceStart + (1ULL << 30);
+    const std::uintptr_t csHi = L_.ClassSpaceEnd();
 
     auto stop = [&](const Regs15& regs) -> std::optional<std::uintptr_t> {
         for (std::uint64_t val : regs) {
-            if (val == 0 || (val & 1ULL) != 0 || val < 0x10000ULL || (val >= csLo && val < csHi)) continue;
-            std::array<std::uint8_t, 28> hdr{};
+            if (val == 0 || (val & 1ULL) != 0 || val < 0x10000ULL || (csLo != 0 && val >= csLo && val < csHi)) continue;
+            std::array<std::uint8_t, 36> hdr{};
             if (!proc_.ReadCached(static_cast<std::uintptr_t>(val), hdr.data(), hdr.size())) continue;
             std::uint32_t length = 0;
             std::memcpy(&length, hdr.data(), 4);
             if (length < L_.fieldStride || length > 0x40000U) continue;
-            std::uint16_t words[12]{};
-            std::memcpy(words, hdr.data() + 4, 24);
-            if (L_.fieldName >= 12 || L_.fieldSignature >= 12) continue;
+            std::uint16_t words[16]{};
+            std::memcpy(words, hdr.data() + 4, 32);
+            if (L_.fieldName >= 16 || L_.fieldSignature >= 16) continue;
             const auto nm = ReadPoolSymbol(*poolOpt, words[L_.fieldName]);
             const auto sg = ReadPoolSymbol(*poolOpt, words[L_.fieldSignature]);
             if (nm.has_value() && sg.has_value() && IsIdentifierOrInternalName(*nm) && IsFieldDescriptor(*sg)) {
@@ -639,7 +586,6 @@ std::vector<JavaField> JvmRuntime::ReadDeclaredFields(std::uintptr_t klassVa) {
         f.descriptor = *sg;
         f.flags = words[base + L_.fieldFlags];
         std::uint32_t off = static_cast<std::uint32_t>(words[base + L_.fieldOffset] >> 2);
-        // Handle objects > 0x4000 bytes (rare, e.g. large arrays/classes) using high offset word if present
         if (highOffsetWord_.has_value()) {
             off |= static_cast<std::uint32_t>(words[base + *highOffsetWord_]) << 14;
         }
@@ -654,7 +600,7 @@ std::vector<JavaField> JvmRuntime::ReadDeclaredFields(std::uintptr_t klassVa) {
 std::uintptr_t JvmRuntime::ReadObjectKlass(std::uintptr_t objVa) const noexcept {
     const auto narrowOpt = proc_.Read<std::uint32_t>(objVa + 8, false);
     if (!narrowOpt.has_value() || *narrowOpt == 0) return 0;
-    return static_cast<std::uintptr_t>(*narrowOpt) << L_.narrowShift;
+    return L_.DecodeKlass(*narrowOpt);
 }
 
 std::optional<std::uintptr_t> JvmRuntime::ReadOopField(std::uintptr_t baseVa, std::uint32_t offset) const noexcept {
@@ -730,18 +676,18 @@ std::vector<std::uintptr_t> JvmRuntime::ReadClassMethodPtrs(std::uintptr_t klass
     if (!entryOpt.has_value() || *entryOpt == 0) return out;
 
     const std::uintptr_t csLo = L_.classSpaceStart;
-    const std::uintptr_t csHi = L_.classSpaceStart + (1ULL << 30);
+    const std::uintptr_t csHi = L_.ClassSpaceEnd();
 
     auto stop = [&](const Regs15& regs) -> std::optional<std::uintptr_t> {
         for (std::uint64_t val : regs) {
-            if (val < (1ULL << 30) || (val & 7ULL) != 0 || val == klassVa || val == pool) continue;
+            if (val < 0x10000ULL || val >= 0x00007FFFFFFFFFFFULL || (val & 7ULL) != 0 || val == klassVa || val == pool) continue;
             if (csLo != 0 && val >= csLo && val < csHi) continue;
             const auto cntOpt = proc_.Read<std::uint32_t>(static_cast<std::uintptr_t>(val), true);
             if (!cntOpt.has_value() || *cntOpt == 0 || *cntOpt > 2000U) continue;
             const auto m0 = proc_.Read<std::uintptr_t>(static_cast<std::uintptr_t>(val) + 8, true);
-            if (!m0.has_value() || *m0 < (1ULL << 30) || (*m0 & 7ULL) != 0) continue;
+            if (!m0.has_value() || *m0 < 0x10000ULL || (*m0 & 7ULL) != 0) continue;
             const auto cm0 = proc_.Read<std::uintptr_t>(*m0 + L_.methodConstMethod, true);
-            if (!cm0.has_value() || *cm0 < (1ULL << 30) || (*cm0 & 7ULL) != 0) continue;
+            if (!cm0.has_value() || *cm0 < 0x10000ULL || (*cm0 & 7ULL) != 0) continue;
             const auto cpBack = proc_.Read<std::uintptr_t>(*cm0 + L_.cmConstants, true);
             if (cpBack.has_value() && *cpBack == pool) {
                 return static_cast<std::uintptr_t>(val);
@@ -771,9 +717,9 @@ std::vector<std::vector<std::uint8_t>> JvmRuntime::ReadClassMethodBytecodes(std:
 
     out.reserve(methods.size());
     for (std::uintptr_t m : methods) {
-        if (m < (1ULL << 30)) continue;
+        if (m < 0x10000ULL) continue;
         const auto cmOpt = proc_.Read<std::uintptr_t>(m + L_.methodConstMethod, true);
-        if (!cmOpt.has_value() || *cmOpt < (1ULL << 30)) continue;
+        if (!cmOpt.has_value() || *cmOpt < 0x10000ULL) continue;
         const auto wordsOpt = proc_.Read<std::uint32_t>(*cmOpt + L_.cmSizeWords, true);
         if (!wordsOpt.has_value()) continue;
         const std::size_t totalBytes = static_cast<std::size_t>(*wordsOpt) * 8ULL;
@@ -787,167 +733,9 @@ std::vector<std::vector<std::uint8_t>> JvmRuntime::ReadClassMethodBytecodes(std:
     return out;
 }
 
-bool JvmRuntime::FindCpCacheStaticField(
-    std::uintptr_t klassVa,
-    std::uintptr_t targetKlassVa,
-    std::string_view targetClassName,
-    std::string_view targetFieldName,
-    std::string_view targetFieldDesc,
-    std::uint32_t targetFieldOff,
-    std::uint16_t& outOperandIndex,
-    bool& outIsLinkedCache,
-    std::uint8_t& outGetOpcode
-) {
-    outOperandIndex = 0;
-    outIsLinkedCache = false;
-    outGetOpcode = 0;
-    if (L_.cpCache == 0) return false;
-    const auto poolOpt = GetConstantPool(klassVa);
-    if (!poolOpt.has_value()) return false;
-    const std::uintptr_t pool = *poolOpt;
-
-    const auto cacheOpt = proc_.Read<std::uintptr_t>(pool + L_.cpCache, true);
-    const std::uintptr_t cache = cacheOpt.value_or(0);
-
-    if (cache >= (1ULL << 30)) {
-        const auto backOpt = proc_.Read<std::uintptr_t>(cache + 8, true);
-        const auto cntOpt = proc_.Read<std::uint32_t>(cache, true);
-        if (backOpt.has_value() && *backOpt == pool && cntOpt.has_value() && *cntOpt > 0 && *cntOpt <= 0x10000U) {
-            struct CacheEntry {
-                std::uint64_t q0;
-                std::uint64_t q1;
-                std::uint64_t q2;
-                std::uint64_t q3;
-            };
-            std::vector<CacheEntry> entries(*cntOpt);
-            if (proc_.ReadCached(cache + 0x10, entries.data(), entries.size() * sizeof(CacheEntry))) {
-                for (std::uint32_t i = 0; i < *cntOpt; ++i) {
-                    if (entries[i].q1 == targetKlassVa && (entries[i].q3 & 0xFFFFULL) == targetFieldOff) {
-                        const std::uint8_t op = static_cast<std::uint8_t>((entries[i].q2 >> 16) & 0xFFU);
-                        outOperandIndex = static_cast<std::uint16_t>(i);
-                        outIsLinkedCache = true;
-                        outGetOpcode = op;
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback for classes where the static field was never executed yet (q1 == 0) or unlinked (cache == 0):
-    // Find Fieldref CP index via UTF8 -> Class / NameAndType -> Fieldref.
-    const auto tagBaseOpt = proc_.Read<std::uintptr_t>(pool + L_.cpTags, true);
-    if (!tagBaseOpt.has_value() || *tagBaseOpt == 0) return false;
-    const auto lenOpt = proc_.Read<std::uint32_t>(*tagBaseOpt, true);
-    if (!lenOpt.has_value() || *lenOpt < 2 || *lenOpt > 0x10000U) return false;
-
-    std::vector<std::uint8_t> tags(*lenOpt);
-    std::vector<std::uint64_t> slots(*lenOpt);
-    if (!proc_.ReadCached(*tagBaseOpt + 4, tags.data(), tags.size())) return false;
-    if (!proc_.ReadCached(pool + L_.cpSymbols, slots.data(), slots.size() * sizeof(std::uint64_t))) return false;
-
-    std::uint16_t idxName = 0, idxField = 0, idxDesc = 0;
-    for (std::uint32_t i = 1; i < *lenOpt; ++i) {
-        if (tags[i] != L_.cpUtf8Tag) continue;
-        const auto s = ReadPoolSymbol(pool, static_cast<std::uint16_t>(i));
-        if (!s.has_value()) continue;
-        if (*s == targetClassName) idxName = static_cast<std::uint16_t>(i);
-        else if (*s == targetFieldName) idxField = static_cast<std::uint16_t>(i);
-        else if (*s == targetFieldDesc) idxDesc = static_cast<std::uint16_t>(i);
-    }
-    if (idxName == 0 || idxField == 0 || idxDesc == 0) return false;
-
-    std::uint16_t natIdx = 0;
-    std::vector<std::uint16_t> clsIdxs;
-    const std::uint32_t natPacked = static_cast<std::uint32_t>(idxField) | (static_cast<std::uint32_t>(idxDesc) << 16);
-    for (std::uint32_t i = 1; i < *lenOpt; ++i) {
-        if (tags[i] == 0 || tags[i] == L_.cpUtf8Tag) continue;
-        const std::uint64_t raw = slots[i];
-        const std::uint32_t low = static_cast<std::uint32_t>(raw & 0xFFFFFFFFULL);
-        if (raw == targetKlassVa || low == idxName) {
-            clsIdxs.push_back(static_cast<std::uint16_t>(i));
-        } else if (low == natPacked) {
-            natIdx = static_cast<std::uint16_t>(i);
-        } else if (raw >= (1ULL << 20) && raw < (1ULL << 47)) {
-            const std::uintptr_t symVa = static_cast<std::uintptr_t>(raw & ~1ULL);
-            const auto slen = proc_.Read<std::uint16_t>(symVa, true);
-            if (slen.has_value() && *slen == targetClassName.size()) {
-                std::string symTxt(*slen, '\0');
-                if (proc_.ReadCached(symVa + L_.symbolHeader, symTxt.data(), *slen) && symTxt == targetClassName) {
-                    clsIdxs.push_back(static_cast<std::uint16_t>(i));
-                }
-            }
-        }
-    }
-    if (natIdx == 0 || clsIdxs.empty()) return false;
-
-    std::uint16_t fieldRefCpIdx = 0;
-    for (std::uint16_t ci : clsIdxs) {
-        const std::uint32_t fPacked = static_cast<std::uint32_t>(ci) | (static_cast<std::uint32_t>(natIdx) << 16);
-        for (std::uint32_t i = 1; i < *lenOpt; ++i) {
-            if (tags[i] == 0 || tags[i] == L_.cpUtf8Tag) continue;
-            if (static_cast<std::uint32_t>(slots[i] & 0xFFFFFFFFULL) == fPacked) {
-                fieldRefCpIdx = static_cast<std::uint16_t>(i);
-                break;
-            }
-        }
-        if (fieldRefCpIdx != 0) break;
-    }
-    if (fieldRefCpIdx == 0) return false;
-
-    if (cache >= (1ULL << 30)) {
-        const auto backOpt = proc_.Read<std::uintptr_t>(cache + 8, true);
-        const auto cntOpt = proc_.Read<std::uint32_t>(cache, true);
-        if (backOpt.has_value() && *backOpt == pool && cntOpt.has_value() && *cntOpt > 0 && *cntOpt <= 0x10000U) {
-            struct CacheEntry { std::uint64_t q0, q1, q2, q3; };
-            std::vector<CacheEntry> entries(*cntOpt);
-            if (proc_.ReadCached(cache + 0x10, entries.data(), entries.size() * sizeof(CacheEntry))) {
-                for (std::uint32_t i = 0; i < *cntOpt; ++i) {
-                    if ((entries[i].q2 & 0xFFFFULL) == fieldRefCpIdx) {
-                        outOperandIndex = static_cast<std::uint16_t>(i);
-                        outIsLinkedCache = true;
-                        outGetOpcode = static_cast<std::uint8_t>((entries[i].q2 >> 16) & 0xFFU);
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-
-    // Unlinked class: operand in ConstMethod is big-endian fieldRefCpIdx
-    outOperandIndex = fieldRefCpIdx;
-    outIsLinkedCache = false;
-    outGetOpcode = 0;
-    return true;
-}
-
-bool JvmRuntime::HasConstantPoolInt(std::uintptr_t klassVa, std::int32_t value) {
-    const auto poolOpt = GetConstantPool(klassVa);
-    if (!poolOpt.has_value()) return false;
-    const auto tagBaseOpt = proc_.Read<std::uintptr_t>(*poolOpt + L_.cpTags, true);
-    if (!tagBaseOpt.has_value() || *tagBaseOpt == 0) return false;
-    const auto lenOpt = proc_.Read<std::uint32_t>(*tagBaseOpt, true);
-    if (!lenOpt.has_value() || *lenOpt < 2 || *lenOpt > 0x10000U) return false;
-
-    std::vector<std::uint8_t> tags(*lenOpt);
-    std::vector<std::uint64_t> slots(*lenOpt);
-    if (!proc_.ReadCached(*tagBaseOpt + 4, tags.data(), tags.size())) return false;
-    if (!proc_.ReadCached(*poolOpt + L_.cpSymbols, slots.data(), slots.size() * sizeof(std::uint64_t))) return false;
-
-    const std::uint32_t want = static_cast<std::uint32_t>(value);
-    for (std::uint32_t i = 1; i < *lenOpt; ++i) {
-        if (tags[i] == 0 || tags[i] == L_.cpUtf8Tag) continue;
-        if (static_cast<std::uint32_t>(slots[i] & 0xFFFFFFFFULL) == want) {
-            return true;
-        }
-    }
-    return false;
-}
-
 std::vector<std::uintptr_t> JvmRuntime::ReadListObjects(std::uintptr_t listObjVa, std::size_t maxCount) {
     if (listObjVa == 0 || maxCount == 0) return {};
 
-    // Unwrap wrapper collections (Collections.synchronizedList, unmodifiableList, CopyOnWriteArraySet, etc.)
     std::uintptr_t curObj = listObjVa;
     for (int depth = 0; depth < 4 && curObj != 0; ++depth) {
         const std::uintptr_t curKlass = ReadObjectKlass(curObj);
@@ -1012,210 +800,6 @@ std::vector<std::uintptr_t> JvmRuntime::ReadListObjects(std::uintptr_t listObjVa
     return {};
 }
 
-const ConstantPoolData* JvmRuntime::ReadConstantPoolData(std::uintptr_t klassVa) {
-    if (const auto it = cpDataCache_.find(klassVa); it != cpDataCache_.end()) {
-        return &it->second;
-    }
-    const auto poolOpt = GetConstantPool(klassVa);
-    if (!poolOpt.has_value()) return nullptr;
-    const std::uintptr_t pool = *poolOpt;
-
-    const auto tagBaseOpt = proc_.Read<std::uintptr_t>(pool + L_.cpTags, true);
-    if (!tagBaseOpt.has_value() || *tagBaseOpt == 0) return nullptr;
-    const auto lenOpt = proc_.Read<std::uint32_t>(*tagBaseOpt, true);
-    if (!lenOpt.has_value() || *lenOpt < 1 || *lenOpt > 0x10000U) return nullptr;
-
-    const std::uint32_t cpLen = *lenOpt;
-    ConstantPoolData data{};
-    data.poolVa = pool;
-    data.klassVa = klassVa;
-    data.length = cpLen;
-    data.tags.resize(cpLen);
-    data.slots.resize(cpLen);
-    if (!proc_.ReadCached(*tagBaseOpt + 4, data.tags.data(), data.tags.size()) ||
-        !proc_.ReadCached(pool + L_.cpSymbols, data.slots.data(), data.slots.size() * sizeof(std::uint64_t))) {
-        return nullptr;
-    }
-
-    auto readSymRaw = [&](std::uint64_t rawPtr) -> std::optional<std::string> {
-        if (rawPtr < 0x10000ULL || rawPtr >= (1ULL << 47)) return std::nullopt;
-        const std::uintptr_t symVa = static_cast<std::uintptr_t>(rawPtr & ~1ULL);
-        const auto slenOpt = proc_.Read<std::uint16_t>(symVa, true);
-        if (!slenOpt.has_value() || *slenOpt > 0x4000U) return std::nullopt;
-        if (*slenOpt == 0) return std::string{};
-        std::string text(*slenOpt, '\0');
-        if (!proc_.ReadCached(symVa + L_.symbolHeader, text.data(), *slenOpt)) return std::nullopt;
-        return text;
-    };
-
-    // Pass 1: UTF-8 entries
-    for (std::uint32_t i = 1; i < cpLen; ++i) {
-        if (data.tags[i] == L_.cpUtf8Tag) {
-            if (auto sym = readSymRaw(data.slots[i]); sym.has_value()) {
-                data.utf8.emplace(static_cast<std::uint16_t>(i), std::move(*sym));
-            }
-        }
-    }
-
-    // Pass 2: NameAndType entries ((u16 nameIdx) | (u16 descIdx << 16))
-    for (std::uint32_t i = 1; i < cpLen; ++i) {
-        if (data.tags[i] == 0 || data.tags[i] == L_.cpUtf8Tag) continue;
-        const std::uint64_t raw = data.slots[i];
-        if ((raw >> 32) != 0) continue;
-        const std::uint16_t lo = static_cast<std::uint16_t>(raw & 0xFFFFU);
-        const std::uint16_t hi = static_cast<std::uint16_t>((raw >> 16) & 0xFFFFU);
-        if (lo == 0 || hi == 0 || lo >= cpLen || hi >= cpLen) continue;
-        const auto itName = data.utf8.find(lo);
-        const auto itDesc = data.utf8.find(hi);
-        if (itName != data.utf8.end() && itDesc != data.utf8.end() && !itDesc->second.empty()) {
-            const char first = itDesc->second[0];
-            if (first == '(' || first == '[' || first == 'L' ||
-                (itDesc->second.size() == 1 && std::string_view("BCDFIJSZ").find(first) != std::string_view::npos)) {
-                data.nameAndTypes.emplace(static_cast<std::uint16_t>(i),
-                                          std::make_pair(itName->second, itDesc->second));
-            }
-        }
-    }
-
-    // Pass 3: Class entries (resolved Klass* plus unresolved CP index only if sharing resolved Class tag)
-    const std::uintptr_t csLo = L_.classSpaceStart;
-    const std::uintptr_t csHi = L_.classSpaceStart + (1ULL << 30);
-    std::unordered_set<std::uint8_t> knownClassTags;
-    for (std::uint32_t i = 1; i < cpLen; ++i) {
-        if (data.tags[i] == 0 || data.tags[i] == L_.cpUtf8Tag) continue;
-        const std::uint64_t raw = data.slots[i];
-        if (raw != 0 && (raw & 7ULL) == 0 && csLo != 0 && raw >= csLo && raw < csHi) {
-            std::string kn = ReadKlassName(static_cast<std::uintptr_t>(raw));
-            if (!kn.empty()) {
-                data.classes.emplace(static_cast<std::uint16_t>(i), std::move(kn));
-                knownClassTags.insert(data.tags[i]);
-            }
-        }
-    }
-    if (!knownClassTags.empty()) {
-        for (std::uint32_t i = 1; i < cpLen; ++i) {
-            const std::uint16_t idx16 = static_cast<std::uint16_t>(i);
-            if (data.classes.count(idx16) || !knownClassTags.count(data.tags[i])) continue;
-            const std::uint64_t raw = data.slots[i];
-            if (raw > 0 && raw < cpLen) {
-                if (const auto uit = data.utf8.find(static_cast<std::uint16_t>(raw)); uit != data.utf8.end()) {
-                    data.classes.emplace(idx16, uit->second);
-                }
-            }
-        }
-    }
-
-    // Pass 4: Fieldref / Methodref / InterfaceMethodref
-    for (std::uint32_t i = 1; i < cpLen; ++i) {
-        if (data.tags[i] == 0 || data.tags[i] == L_.cpUtf8Tag) continue;
-        const std::uint64_t raw = data.slots[i];
-        if ((raw >> 32) != 0) continue;
-        const std::uint16_t clsIdx = static_cast<std::uint16_t>(raw & 0xFFFFU);
-        const std::uint16_t natIdx = static_cast<std::uint16_t>((raw >> 16) & 0xFFFFU);
-        const auto natIt = data.nameAndTypes.find(natIdx);
-        if (natIt == data.nameAndTypes.end() || clsIdx == 0 || clsIdx >= cpLen) continue;
-
-        std::string ownerName;
-        if (const auto cit = data.classes.find(clsIdx); cit != data.classes.end()) {
-            ownerName = cit->second;
-        } else {
-            const std::uint64_t clsRaw = data.slots[clsIdx];
-            if (auto sym = readSymRaw(clsRaw); sym.has_value()) {
-                ownerName = *sym;
-                data.classes.emplace(clsIdx, ownerName);
-            } else if ((clsRaw >> 16) == 0 && clsRaw > 0 && clsRaw < cpLen) {
-                if (const auto uit = data.utf8.find(static_cast<std::uint16_t>(clsRaw)); uit != data.utf8.end()) {
-                    ownerName = uit->second;
-                    data.classes.emplace(clsIdx, ownerName);
-                }
-            }
-        }
-        if (ownerName.empty()) continue;
-
-        CpMemberRef ref{};
-        ref.valid = true;
-        ref.isMethod = !natIt->second.second.empty() && natIt->second.second[0] == '(';
-        ref.owner = std::move(ownerName);
-        ref.name = natIt->second.first;
-        ref.descriptor = natIt->second.second;
-        data.memberRefs.emplace(static_cast<std::uint16_t>(i), std::move(ref));
-    }
-
-    // Pass 5: Resolved Reference Map + String/Numeric literals
-    if (L_.cpRefMap != 0) {
-        const auto rmOpt = proc_.Read<std::uintptr_t>(pool + L_.cpRefMap, true);
-        if (rmOpt.has_value() && *rmOpt >= (1ULL << 20)) {
-            const auto rmCnt = proc_.Read<std::uint32_t>(*rmOpt, true).value_or(0);
-            if (rmCnt > 0 && rmCnt <= 0x10000U) {
-                data.referenceMap.resize(rmCnt);
-                if (!proc_.ReadCached(*rmOpt + 4, data.referenceMap.data(), rmCnt * sizeof(std::uint16_t))) {
-                    data.referenceMap.clear();
-                }
-            }
-        }
-    }
-
-    for (std::uint32_t i = 1; i < cpLen; ++i) {
-        if (data.tags[i] == 0 || data.tags[i] == L_.cpUtf8Tag) continue;
-        const std::uint16_t idx16 = static_cast<std::uint16_t>(i);
-        if (data.classes.count(idx16) || data.nameAndTypes.count(idx16) || data.memberRefs.count(idx16)) continue;
-        const std::uint64_t raw = data.slots[i];
-
-        if ((raw >> 32) != 0 && raw < (1ULL << 47) && !(csLo != 0 && raw >= csLo && raw < csHi)) {
-            if (auto sym = readSymRaw(raw); sym.has_value()) {
-                data.strings.emplace(idx16, *sym);
-                continue;
-            }
-        }
-        // Populate 32-bit int/float views whenever the slot isn't a Symbol*/Klass*/Class/NAT/MemberRef
-        // (even if 64-bit HotSpot left non-zero upper bits on a 32-bit ConstantPool::int_at_put write).
-        if (!(csLo != 0 && raw >= csLo && raw < csHi)) {
-            const std::uint32_t u32 = static_cast<std::uint32_t>(raw & 0xFFFFFFFFULL);
-            data.ints[idx16] = static_cast<std::int32_t>(u32);
-            float fVal = 0.0f;
-            std::memcpy(&fVal, &u32, sizeof(float));
-            data.floats[idx16] = fVal;
-        }
-        data.longs[idx16] = static_cast<std::int64_t>(raw);
-        double dVal = 0.0;
-        std::memcpy(&dVal, &raw, sizeof(double));
-        data.doubles[idx16] = dVal;
-    }
-
-    // Pass 6: ConstantPoolCache entries
-    if (L_.cpCache != 0) {
-        const auto cacheOpt = proc_.Read<std::uintptr_t>(pool + L_.cpCache, true);
-        if (cacheOpt.has_value() && *cacheOpt >= (1ULL << 30)) {
-            const auto back = proc_.Read<std::uintptr_t>(*cacheOpt + 8, true);
-            const auto cnt = proc_.Read<std::uint32_t>(*cacheOpt, true);
-            if (back.has_value() && *back == pool && cnt.has_value() && *cnt > 0 && *cnt <= 0x10000U) {
-                struct RawCpCacheEntry {
-                    std::uint64_t f1;
-                    std::uint64_t f2;
-                    std::uint64_t indices;
-                    std::uint64_t flags;
-                };
-                std::vector<RawCpCacheEntry> rawEntries(*cnt);
-                if (proc_.ReadCached(*cacheOpt + 0x10, rawEntries.data(), rawEntries.size() * sizeof(RawCpCacheEntry))) {
-                    data.hasCache = true;
-                    data.cache.resize(*cnt);
-                    for (std::uint32_t i = 0; i < *cnt; ++i) {
-                        data.cache[i].cpIndex = static_cast<std::uint16_t>(rawEntries[i].indices & 0xFFFFULL);
-                        data.cache[i].bytecode1 = static_cast<std::uint8_t>((rawEntries[i].indices >> 16) & 0xFFULL);
-                        data.cache[i].bytecode2 = static_cast<std::uint8_t>((rawEntries[i].indices >> 24) & 0xFFULL);
-                        data.cache[i].f1 = static_cast<std::uintptr_t>(rawEntries[i].f1);
-                        data.cache[i].f2 = static_cast<std::uintptr_t>(rawEntries[i].f2);
-                        data.cache[i].flags = rawEntries[i].flags;
-                    }
-                }
-            }
-        }
-    }
-
-    auto [insIt, _] = cpDataCache_.emplace(klassVa, std::move(data));
-    return &insIt->second;
-}
-
 std::vector<JavaMethod> JvmRuntime::ReadDeclaredMethods(std::uintptr_t klassVa, bool includeBytecode) {
     if (const auto it = methodsCache_.find(klassVa); it != methodsCache_.end()) {
         if (!includeBytecode || methodsHaveBytecode_[klassVa]) {
@@ -1246,15 +830,15 @@ std::vector<JavaMethod> JvmRuntime::ReadDeclaredMethods(std::uintptr_t klassVa, 
 
     out.reserve(ptrs.size());
     for (std::uintptr_t m : ptrs) {
-        if (m < (1ULL << 30)) continue;
+        if (m < 0x10000ULL) continue;
         const auto cmOpt = proc_.Read<std::uintptr_t>(m + L_.methodConstMethod, true);
-        if (!cmOpt.has_value() || *cmOpt < (1ULL << 30)) continue;
+        if (!cmOpt.has_value() || *cmOpt < 0x10000ULL) continue;
         const std::uintptr_t cm = *cmOpt;
 
         std::uint16_t cmFlags = 0;
         if (L_.cmFlags != 0) {
             cmFlags = proc_.Read<std::uint16_t>(cm + L_.cmFlags, true).value_or(0);
-            if ((cmFlags & 0x0040U) != 0) continue; // skip VM-generated overpass default bridge
+            if ((cmFlags & 0x0040U) != 0) continue;
         }
 
         const auto nIdxOpt = emu_.EmulateCall(nameDec, m, 15000);
@@ -1303,7 +887,7 @@ std::vector<JavaMethod> JvmRuntime::ReadDeclaredMethods(std::uintptr_t klassVa, 
                             ptr -= 2;
                             return proc_.Read<std::uint16_t>(ptr, true);
                         };
-                        if (cmFlags & 0x10U) (void)walkU16(endPtr); // generic signature
+                        if (cmFlags & 0x10U) (void)walkU16(endPtr);
                         if (cmFlags & 0x20U) {
                             if (auto pc = walkU16(endPtr); pc.has_value() && *pc <= 255U && endPtr >= cm + L_.cmCodeOffset + 4ULL * *pc) {
                                 endPtr -= 4ULL * *pc;

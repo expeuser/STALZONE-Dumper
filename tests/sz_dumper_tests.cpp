@@ -1,5 +1,11 @@
+#include "MockMemoryAccessor.hpp"
+#include "common/JsonUtil.hpp"
+#include "common/StringUtil.hpp"
+#include "core/DmaInternal.hpp"
 #include "core/ProcessReader.hpp"
+#include "emu/RemoteEmulator.hpp"
 #include "jvm/JvmLayout.hpp"
+#include "jvm/JvmRuntime.hpp"
 #include "resolver/ClassExporter.hpp"
 #include "resolver/SdkExporter.hpp"
 #include "resolver/StalzoneResolver.hpp"
@@ -289,6 +295,239 @@ void TestMacroOpcodesAndMultiHolderExport() {
           "SdkExporter emits multi-holder PosX/Y/Z and PrevX/Y/Z offsets");
 }
 
+void TestCommonJsonAndStrings() {
+    const std::string escaped = szd::EscapeJson("line1\n\"quoted\"\\tab\t");
+    Check(escaped == "line1\\n\\\"quoted\\\"\\\\tab\\t", "EscapeJson escapes quotes, slashes, and controls");
+
+    std::unordered_map<std::string, szd::JsonFlatValue> parsed;
+    const bool okJson = szd::ParseFlatJsonObject(
+        "{ \"b\": 42, \"a\": \"hello\\nworld\", \"big\": 33285996544, \"flag\": true }", parsed);
+    std::uint32_t u32 = 0;
+    std::uint64_t u64 = 0;
+    const auto strVal = szd::JsonGetString(parsed, "a");
+    Check(okJson && strVal.has_value() && *strVal == "hello\nworld" &&
+              szd::JsonGetU32(parsed, "b", u32) && u32 == 42U &&
+              szd::JsonGetU64(parsed, "big", u64) && u64 == 33285996544ULL,
+          "ParseFlatJsonObject handles unordered keys, escapes, and 64-bit ints");
+
+    Check(!szd::ParseFlatJsonObject("{ \"broken\": 123 ", parsed),
+          "ParseFlatJsonObject rejects truncated JSON");
+
+    std::uint64_t hx = 0;
+    Check(szd::ParseHexU64("0x7FFE1234", hx) && hx == 0x7FFE1234ULL &&
+              !szd::ParseHexU64("0xZZ", hx),
+          "ParseHexU64 parses hex strings and rejects invalid digits");
+    Check(szd::EqualsIgnoreCaseAscii("Jvm.DLL", "jvm.dll") &&
+              szd::IsLibraryOrJdkClass("org/lwjgl/opengl/GL11") &&
+              !szd::IsLibraryOrJdkClass("net/stalzone/Game"),
+          "StringUtil helpers match ASCII case-insensitively and filter JDK libs");
+}
+
+void TestMockMemoryAndCrossPageReads() {
+    auto mock = std::make_shared<szd::test::MockMemoryAccessor>();
+    mock->ReserveSpace(0x100000ULL, 0x2000ULL);
+    const std::uint64_t crossVal = 0x1122334455667788ULL;
+    mock->WriteBytes(0x100FFCULL, &crossVal, sizeof(crossVal));
+
+    IMAGE_DOS_HEADER dos{};
+    dos.e_magic = IMAGE_DOS_SIGNATURE;
+    dos.e_lfanew = 0x80;
+    IMAGE_NT_HEADERS64 nt{};
+    nt.Signature = IMAGE_NT_SIGNATURE;
+    nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt.FileHeader.TimeDateStamp = 0x6789ABCDU;
+    nt.OptionalHeader.SizeOfImage = 0x200000U;
+    mock->ReserveSpace(0x7FF00000ULL, 0x1000ULL, MEM_IMAGE, PAGE_READONLY);
+    mock->WriteBytes(0x7FF00000ULL, &dos, sizeof(dos));
+    mock->WriteBytes(0x7FF00080ULL, &nt, sizeof(nt));
+    mock->modules.push_back(szd::RemoteModuleInfo{ "jvm.dll", "C:\\jvm.dll", 0x7FF00000ULL, 0x200000ULL, 0x6789ABCDU, 0, 0, 0, 0 });
+
+    szd::ProcessReader reader(mock);
+    Check(reader.IsAttached() && reader.Pid() == 1337 && reader.Mode() == szd::AccessMode::Custom,
+          "ProcessReader attaches to MockMemoryAccessor");
+
+    const auto readCross = reader.Read<std::uint64_t>(0x100FFCULL, true);
+    Check(readCross.has_value() && *readCross == crossVal && reader.CachedPageCount() == 2,
+          "ProcessReader ReadCached crosses 4KB page boundary and caches 2 pages");
+
+    const auto mod = reader.FindModule("JVM.DLL");
+    const std::string peFp = mod.has_value() ? reader.ComputeModulePeFingerprint(*mod) : std::string{};
+    Check(mod.has_value() && mod->base == 0x7FF00000ULL && peFp.size() == 64,
+          "ProcessReader resolves mock module and computes 64-char PE fingerprint");
+}
+
+void TestDmaMemoryMapParsers() {
+    const std::string pteSample =
+        "00000007c0000000-00000007c00fffff rw  Private\n"
+        "00000007c0200000-00000007c020ffff rx  Private\n";
+    const auto ptes = szd::dma_detail::ParsePteText(pteSample);
+    Check(ptes.size() == 2 && ptes[0].start == 0x7C0000000ULL && ptes[0].end == 0x7C0100000ULL &&
+              ptes[0].protect == PAGE_READWRITE && ptes[1].protect == PAGE_EXECUTE_READ,
+          "DmaMemoryMap ParsePteText parses hex ranges and protections");
+
+    szd::dma_detail::VadSpan largeVad{};
+    largeVad.start = 0x7C0000000ULL;
+    largeVad.end = 0x800000000ULL; // 1 GB
+    largeVad.type = MEM_PRIVATE;
+    largeVad.protect = PAGE_READWRITE;
+    largeVad.isLargePriv = true;
+    const auto regions = szd::dma_detail::BuildMergedRegions({ largeVad }, ptes);
+    Check(regions.size() == 4 &&
+              regions[0].state == MEM_COMMIT && regions[0].size == 0x100000ULL &&
+              regions[1].state == MEM_RESERVE && regions[1].base == 0x7C0100000ULL &&
+              regions[2].state == MEM_COMMIT && regions[2].base == 0x7C0200000ULL &&
+              regions[3].state == MEM_RESERVE && regions[3].allocBase == 0x7C0000000ULL,
+          "DmaMemoryMap BuildMergedRegions splits 1GB private VAD around committed PTEs");
+
+    std::vector<std::uintptr_t> tebs;
+    std::unordered_set<std::uintptr_t> seen;
+    szd::dma_detail::ParseThreadsTextTebs(
+        "# header\n  1 1234 -- 000000a1b2c30000 : state\n  2 1235 -- 000000a1b2c32000 : state\n",
+        tebs, seen);
+    Check(tebs.size() == 2 && tebs[0] == 0xA1B2C30000ULL && tebs[1] == 0xA1B2C32000ULL,
+          "DmaMemoryMap ParseThreadsTextTebs extracts page-aligned TEBs");
+}
+
+void TestJvmLayoutCacheAndRuntimeMock() {
+    szd::JvmLayout layout{};
+    layout.jvmSha256 = "aaaa1111";
+    layout.jvmPeId = "bbbb2222";
+    layout.version = 4;
+    layout.narrowShift = 3;
+    layout.narrowKlassBase = 0;
+    layout.klassNext = 16;
+    layout.klassLoaderData = 48;
+    layout.klassMirror = 152;
+    layout.klassSuper = 192;
+    layout.klassArrayElement = 232;
+    layout.klassFieldCount = 448;
+    layout.klassMethodCount = 304;
+    layout.mirrorKlass = 80;
+    layout.mirrorName = 20;
+    layout.mirrorClassLoader = 28;
+    layout.stringValue = 12;
+    layout.stringCoder = 20;
+    layout.loaderDataClasses = 48;
+    layout.classLoaderData = 64;
+    layout.classLoaderScl = 116;
+    layout.cpTags = 16;
+    layout.cpHolder = 40;
+    layout.cpSymbols = 80;
+    layout.cpCache = 64;
+    layout.cpUtf8Tag = 10;
+    layout.symbolHeader = 6;
+    layout.slotConstantPool = 9;
+    layout.slotFieldArray = 20;
+    layout.slotMethodArray = 21;
+    layout.methodNameDecoderRva = 0x1000;
+    layout.methodSigDecoderRva = 0x2000;
+    layout.methodConstMethod = 40;
+    layout.methodFlags = 16;
+    layout.cmConstants = 64;
+    layout.cmSizeWords = 12;
+    layout.cmSizeOfParameters = 32;
+    layout.cmCodeOffset = 72;
+    layout.fieldStride = 9;
+    layout.fieldFlags = 0;
+    layout.fieldName = 4;
+    layout.fieldSignature = 1;
+    layout.fieldOffset = 5;
+    layout.fieldInitval = 3;
+    layout.classSpaceStart = 0x7C0000000ULL;
+    layout.classSpaceEnd = 0x800000000ULL;
+
+    const auto cacheFile = std::filesystem::temp_directory_path() / "sz_dumper_test_layout_cache.json";
+    const bool saved = szd::SaveJvmLayoutCache(cacheFile.string(), layout);
+    szd::JvmLayout loaded{};
+    const bool hitExact = szd::TryLoadJvmLayoutCache(cacheFile.string(), "aaaa1111", "bbbb2222", loaded);
+    const bool missSha = szd::TryLoadJvmLayoutCache(cacheFile.string(), "cccc3333", "bbbb2222", loaded);
+    std::error_code ec;
+    std::filesystem::remove(cacheFile, ec);
+
+    Check(saved && hitExact && loaded.klassFieldCount == 448 &&
+              loaded.ClassSpaceEnd() == 0x800000000ULL && !missSha,
+          "JvmLayoutCache saves/loads layout and invalidates on SHA mismatch");
+
+    // Mock JVM heap objects: ReadObjectKlass, ReadArraySlots, and Latin1/UTF-16 ReadJavaString
+    auto mock = std::make_shared<szd::test::MockMemoryAccessor>();
+    mock->ReserveSpace(0x200000ULL, 0x4000ULL);
+    // Compressed Klass* at +8: 0x00100000 -> << 3 = 0x800000
+    mock->WriteVal<std::uint32_t>(0x200108ULL, 0x00100000U);
+
+    // Latin1 string at 0x201000, byte[] at 0x202000 (narrow ref = 0x202000 >> 3 = 0x40400)
+    mock->WriteVal<std::uint32_t>(0x201000ULL + layout.stringValue, 0x40400U);
+    mock->WriteVal<std::uint8_t>(0x201000ULL + layout.stringCoder, 0);
+    mock->WriteVal<std::uint32_t>(0x202000ULL + 12, 5U);
+    mock->WriteBytes(0x202000ULL + 16, "Hello", 5);
+
+    // UTF-16 string with surrogate pair U+1F600 (D83D DE00 -> F0 9F 98 80) at 0x201200, byte[] at 0x202200
+    mock->WriteVal<std::uint32_t>(0x201200ULL + layout.stringValue, 0x40440U);
+    mock->WriteVal<std::uint8_t>(0x201200ULL + layout.stringCoder, 1);
+    mock->WriteVal<std::uint32_t>(0x202200ULL + 12, 4U);
+    const std::uint8_t utf16Bytes[4] = { 0x3D, 0xD8, 0x00, 0xDE };
+    mock->WriteBytes(0x202200ULL + 16, utf16Bytes, 4);
+
+    // Object[] at 0x203000 pointing to both strings
+    mock->WriteVal<std::uint32_t>(0x203000ULL + 12, 2U);
+    mock->WriteVal<std::uint32_t>(0x203000ULL + 16, static_cast<std::uint32_t>(0x201000ULL >> 3));
+    mock->WriteVal<std::uint32_t>(0x203000ULL + 20, static_cast<std::uint32_t>(0x201200ULL >> 3));
+
+    szd::ProcessReader proc(mock);
+    szd::RemoteEmulator emu(proc);
+    szd::JvmRuntime rt(proc, emu, layout);
+
+    const std::uintptr_t decodedKlass = rt.ReadObjectKlass(0x200100ULL);
+    const auto sLatin1 = rt.ReadJavaString(0x201000ULL);
+    const auto sUtf16 = rt.ReadJavaString(0x201200ULL);
+    const auto arrSlots = rt.ReadArraySlots(0x203000ULL, 16);
+    Check(decodedKlass == 0x800000ULL &&
+              sLatin1.has_value() && *sLatin1 == "Hello" &&
+              sUtf16.has_value() && *sUtf16 == "\xF0\x9F\x98\x80" &&
+              arrSlots.has_value() && arrSlots->size() == 2 &&
+              (*arrSlots)[0] == 0x201000ULL && (*arrSlots)[1] == 0x201200ULL,
+          "JvmRuntime decodes compressed Klass, Latin1/UTF-16 strings, and Object[] slots");
+}
+
+void TestBytecodeDecoderModes() {
+    szd::BytecodeDecoder dec;
+    dec.LoadStandardJvmDefaults();
+    szd::ConstantPoolData cp{};
+    cp.classes[5] = "java/lang/StringBuilder";
+    cp.strings[10] = "@";
+    cp.memberRefs[15] = szd::CpMemberRef{ true, true, false, "java/lang/Integer", "toHexString", "(I)Ljava/lang/String;" };
+
+    szd::JavaMethod m{};
+    // new #5; ldc #10; invokestatic #15; areturn
+    m.bytecodes = { 0xBB, 0x00, 0x05, 0x12, 0x0A, 0xB8, 0x00, 0x0F, 0xB0 };
+    const auto insns = dec.Decode(m, &cp);
+    Check(dec.IsUsingStandardOpcodes() && insns.size() == 4 &&
+              insns[0].stdOp == 0xBB && insns[0].typeName == "java/lang/StringBuilder" &&
+              insns[1].stdOp == 0x12 && insns[1].stringVal == "@" &&
+              insns[2].stdOp == 0xB8 && insns[2].memberRef.name == "toHexString" &&
+              insns[3].stdOp == 0xB0,
+          "BytecodeDecoder decodes standard unpermuted JVM bytecodes cleanly");
+
+    dec.LoadStaticDefaults();
+    szd::ConstantPoolData cpPerm{};
+    cpPerm.hasCache = true;
+    cpPerm.cache.resize(2);
+    cpPerm.cache[1].cpIndex = 7;
+    cpPerm.memberRefs[7] = szd::CpMemberRef{ true, false, false, "Entity", "posX", "D" };
+    cpPerm.referenceMap = { 3 };
+    cpPerm.strings[3] = "anchor";
+
+    szd::JavaMethod mp{};
+    // fused aload_0+getfield (0xE0, unused, LE idx=1,0) + fast_aldc (0xE6, ridx=0) + return (0x7C)
+    mp.bytecodes = { 0xE0, 0x00, 0x01, 0x00, 0xE6, 0x00, 0x7C };
+    const auto pInsns = dec.Decode(mp, &cpPerm);
+    Check(!dec.IsUsingStandardOpcodes() && pInsns.size() == 4 &&
+              pInsns[0].stdOp == 0x2A && pInsns[0].isFusedAload0Getfield &&
+              pInsns[1].stdOp == 0xB4 && pInsns[1].memberRef.name == "posX" &&
+              pInsns[2].stdOp == 0x13 && pInsns[2].stringVal == "anchor" &&
+              pInsns[3].stdOp == 0xB1,
+          "BytecodeDecoder decodes fused aload_0+getfield and fast_aldc in permuted mode");
+}
+
 } // namespace
 
 int main() {
@@ -299,6 +538,11 @@ int main() {
     TestProcessReaderSelfAndCache();
     TestSdkHeaderGeneration();
     TestMacroOpcodesAndMultiHolderExport();
+    TestCommonJsonAndStrings();
+    TestMockMemoryAndCrossPageReads();
+    TestDmaMemoryMapParsers();
+    TestJvmLayoutCacheAndRuntimeMock();
+    TestBytecodeDecoderModes();
     std::printf("Summary: %d passed, %d failed\n", gPassed, gFailed);
     return gFailed == 0 ? 0 : 1;
 }

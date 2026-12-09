@@ -1,6 +1,8 @@
 #include "resolver/ClassExporter.hpp"
 #include "resolver/SdkExporter.hpp"
 #include "resolver/StaticAnalyzer.hpp"
+#include "common/JsonUtil.hpp"
+#include "common/StringUtil.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -26,30 +28,6 @@ namespace {
                        }) != hay.end();
 }
 
-[[nodiscard]] std::string EscapeJson(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (unsigned char c : s) {
-        if (c == '"' || c == '\\') {
-            out.push_back('\\');
-            out.push_back(static_cast<char>(c));
-        } else if (c == '\n') {
-            out += "\\n";
-        } else if (c == '\r') {
-            out += "\\r";
-        } else if (c == '\t') {
-            out += "\\t";
-        } else if (c < 0x20U) {
-            char buf[8]{};
-            std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-            out += buf;
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    return out;
-}
-
 [[nodiscard]] std::string EscapeComment(std::string_view s) {
     std::string out;
     out.reserve(s.size());
@@ -58,24 +36,6 @@ namespace {
         else if (c == '\r') out += "\\r";
         else if (c < 0x20U) out.push_back(' ');
         else out.push_back(static_cast<char>(c));
-    }
-    return out;
-}
-
-[[nodiscard]] std::string HexStr(std::uint64_t v) {
-    char buf[32]{};
-    std::snprintf(buf, sizeof(buf), "0x%llX", static_cast<unsigned long long>(v));
-    return buf;
-}
-
-[[nodiscard]] std::string SanitizeIdent(std::string_view raw) {
-    std::string out;
-    out.reserve(raw.size() + 2);
-    for (unsigned char c : raw) {
-        out.push_back(std::isalnum(c) ? static_cast<char>(c) : '_');
-    }
-    if (out.empty() || std::isdigit(static_cast<unsigned char>(out.front()))) {
-        out.insert(out.begin(), '_');
     }
     return out;
 }
@@ -97,22 +57,7 @@ namespace {
 } // namespace
 
 bool ClassExporter::IsLibraryClass(std::string_view internalName) noexcept {
-    constexpr std::string_view kPrefixes[] = {
-        "java/", "javax/", "sun/", "jdk/", "com/sun/", "com/oracle/",
-        "org/ietf/", "org/omg/", "org/w3c/", "org/xml/", "org/jcp/",
-        "org/lwjgl/", "io/netty/", "com/google/", "org/apache/", "it/unimi/",
-        "kotlin/", "kotlinx/", "org/tinylog/", "org/bytedeco/", "com/fasterxml/",
-        "org/jgrapht/", "org/jctools/", "org/whispersystems/", "net/objecthunter/",
-        "com/vladsch/", "com/squarespace/", "khttp/", "imgui/", "org/slf4j/",
-        "oshi/", "com/mojang/brigadier/"
-    };
-    if (internalName.empty() || internalName.front() == '[') return true;
-    for (auto p : kPrefixes) {
-        if (internalName.size() >= p.size() && internalName.substr(0, p.size()) == p) {
-            return true;
-        }
-    }
-    return false;
+    return IsLibraryOrJdkClass(internalName);
 }
 
 std::string ClassExporter::JvmDescriptorToJavaType(std::string_view desc) {

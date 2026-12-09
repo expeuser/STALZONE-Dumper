@@ -1,5 +1,7 @@
 #include "resolver/SdkExporter.hpp"
 
+#include "common/JsonUtil.hpp"
+#include "common/StringUtil.hpp"
 #include "core/ProcessReader.hpp"
 
 #include <Windows.h>
@@ -16,46 +18,15 @@ namespace szd {
 namespace {
 
 std::string JsonEscape(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (unsigned char c : s) {
-        if (c == '"' || c == '\\') {
-            out.push_back('\\');
-            out.push_back(static_cast<char>(c));
-        } else if (c == '\n') {
-            out += "\\n";
-        } else if (c == '\r') {
-            out += "\\r";
-        } else if (c == '\t') {
-            out += "\\t";
-        } else if (c < 0x20U) {
-            char buf[8]{};
-            std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-            out += buf;
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    return out;
+    return EscapeJson(s);
 }
 
 std::string ToHexStr(std::uint64_t v) {
-    char buf[32]{};
-    std::snprintf(buf, sizeof(buf), "0x%llX", static_cast<unsigned long long>(v));
-    return buf;
+    return HexStr(v);
 }
 
 std::string SanitizeCppIdent(std::string_view raw) {
-    std::string out;
-    out.reserve(raw.size() + 2);
-    for (unsigned char c : raw) {
-        if (std::isalnum(c)) out.push_back(static_cast<char>(c));
-        else out.push_back('_');
-    }
-    if (out.empty() || std::isdigit(static_cast<unsigned char>(out.front()))) {
-        out.insert(out.begin(), '_');
-    }
-    return out;
+    return SanitizeIdent(raw);
 }
 
 void WriteVariantsJson(std::ofstream& out, const std::vector<VariantCandidate>& vars, const char* indent) {

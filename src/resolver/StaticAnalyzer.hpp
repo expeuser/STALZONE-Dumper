@@ -57,8 +57,10 @@ struct StaticCoordCodecProgram {
 class BytecodeDecoder {
 public:
     void LoadStaticDefaults() noexcept;
+    void LoadStandardJvmDefaults() noexcept;
     bool Calibrate(JvmRuntime& jvm);
     [[nodiscard]] bool IsCalibrated() const noexcept { return calibrated_; }
+    [[nodiscard]] bool IsUsingStandardOpcodes() const noexcept { return usingStandardOpcodes_; }
 
     void SetStringDecryptor(
         std::string ownerClass,
@@ -115,6 +117,7 @@ private:
     };
 
     bool calibrated_ = false;
+    bool usingStandardOpcodes_ = false;
     std::string decryptOwner_;
     std::string decryptField_;
     const std::vector<std::string>* decryptTable_ = nullptr;

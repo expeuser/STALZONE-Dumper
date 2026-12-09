@@ -1,9 +1,10 @@
 #include "core/ProcessReader.hpp"
 #include "core/DmaBackend.hpp"
+#include "common/CryptoUtil.hpp"
+#include "common/StringUtil.hpp"
 
 #include <TlHelp32.h>
 #include <Psapi.h>
-#include <bcrypt.h>
 #include <algorithm>
 #include <cctype>
 #include <vector>
@@ -12,32 +13,6 @@ namespace szd {
 
 namespace {
 
-[[nodiscard]] bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) !=
-            std::tolower(static_cast<unsigned char>(b[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-[[nodiscard]] std::string WideToUtf8(std::wstring_view ws) {
-    if (ws.empty()) {
-        return {};
-    }
-    const int needed = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) {
-        return {};
-    }
-    std::string out(static_cast<std::size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), needed, nullptr, nullptr);
-    return out;
-}
-
 [[nodiscard]] bool IsValidUserPtr(std::uintptr_t va) noexcept {
     return va >= 0x10000ULL && va <= 0x00007FFFFFFFFFFFULL;
 }
@@ -45,12 +20,34 @@ namespace {
 } // namespace
 
 ProcessReader::ProcessReader() noexcept = default;
+
+ProcessReader::ProcessReader(std::shared_ptr<IMemoryAccessor> customAccessor) noexcept {
+    SetCustomAccessor(std::move(customAccessor));
+}
+
 ProcessReader::~ProcessReader() {
     Detach();
     DisableDmaMode();
+    custom_.reset();
+}
+
+void ProcessReader::SetCustomAccessor(std::shared_ptr<IMemoryAccessor> customAccessor) noexcept {
+    Detach();
+    DisableDmaMode();
+    custom_ = std::move(customAccessor);
+    mode_ = custom_ ? AccessMode::Custom : AccessMode::LocalRpm;
+}
+
+void ProcessReader::ClearCustomAccessor() noexcept {
+    ClearPageCache();
+    custom_.reset();
+    if (mode_ == AccessMode::Custom) {
+        mode_ = AccessMode::LocalRpm;
+    }
 }
 
 bool ProcessReader::EnableDmaMode(std::string_view deviceArg, std::string& outError, bool verbose, std::string_view memmapPath) {
+    ClearCustomAccessor();
     Detach();
     if (!dma_) dma_ = std::make_unique<DmaBackend>();
     if (!dma_->Connect(deviceArg, outError, verbose, memmapPath)) {
@@ -69,7 +66,9 @@ void ProcessReader::DisableDmaMode() noexcept {
         dma_->Disconnect();
         dma_.reset();
     }
-    mode_ = AccessMode::LocalRpm;
+    if (mode_ == AccessMode::DmaFpga) {
+        mode_ = AccessMode::LocalRpm;
+    }
 }
 
 std::string ProcessReader::DmaDeviceArg() const {
@@ -77,6 +76,9 @@ std::string ProcessReader::DmaDeviceArg() const {
 }
 
 std::string ProcessReader::ModeLabel() const {
+    if (mode_ == AccessMode::Custom) {
+        return custom_ ? custom_->ModeLabel() : std::string("Custom (Mock)");
+    }
     if (mode_ == AccessMode::DmaFpga) {
         const std::string dev = DmaDeviceArg();
         return "DMA (" + (dev.empty() ? std::string("fpga") : dev) + ")";
@@ -85,6 +87,9 @@ std::string ProcessReader::ModeLabel() const {
 }
 
 bool ProcessReader::IsAttached() const noexcept {
+    if (mode_ == AccessMode::Custom) {
+        return custom_ != nullptr && custom_->IsAttached();
+    }
     if (mode_ == AccessMode::DmaFpga) {
         return dma_ != nullptr && dma_->IsAttached();
     }
@@ -92,14 +97,29 @@ bool ProcessReader::IsAttached() const noexcept {
 }
 
 std::uint32_t ProcessReader::Pid() const noexcept {
+    if (mode_ == AccessMode::Custom) {
+        return custom_ ? custom_->Pid() : 0;
+    }
     return (mode_ == AccessMode::DmaFpga && dma_) ? dma_->Pid() : pid_;
 }
 
 std::string ProcessReader::ProcessPath() const {
+    if (mode_ == AccessMode::Custom) {
+        return custom_ ? custom_->ProcessPath() : std::string{};
+    }
     return (mode_ == AccessMode::DmaFpga && dma_) ? dma_->ProcessPath() : processPath_;
 }
 
 bool ProcessReader::AttachByName(std::string_view processName, std::string& outError) {
+    if (mode_ == AccessMode::Custom) {
+        ClearPageCache();
+        if (custom_ && custom_->IsAttached()) {
+            outError.clear();
+            return true;
+        }
+        outError = "Custom memory accessor is not attached.";
+        return false;
+    }
     if (mode_ == AccessMode::DmaFpga) {
         ClearPageCache();
         if (!dma_) {
@@ -111,14 +131,15 @@ bool ProcessReader::AttachByName(std::string_view processName, std::string& outE
     Detach();
     UniqueHandle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
     if (!snap.IsValid()) {
-        outError = "CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) failed.";
+        outError = "CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) failed (" +
+                   FormatWin32ErrorMessage(GetLastError()) + ").";
         return false;
     }
 
     PROCESSENTRY32W entry{};
     entry.dwSize = sizeof(entry);
     if (!Process32FirstW(snap.Get(), &entry)) {
-        outError = "Process32FirstW failed.";
+        outError = "Process32FirstW failed (" + FormatWin32ErrorMessage(GetLastError()) + ").";
         return false;
     }
 
@@ -139,6 +160,15 @@ bool ProcessReader::AttachByName(std::string_view processName, std::string& outE
 }
 
 bool ProcessReader::AttachAutoStalzone(std::string& outError) {
+    if (mode_ == AccessMode::Custom) {
+        ClearPageCache();
+        if (custom_ && custom_->IsAttached()) {
+            outError.clear();
+            return true;
+        }
+        outError = "Custom memory accessor is not attached.";
+        return false;
+    }
     if (mode_ == AccessMode::DmaFpga) {
         ClearPageCache();
         if (!dma_) {
@@ -147,55 +177,111 @@ bool ProcessReader::AttachAutoStalzone(std::string& outError) {
         }
         return dma_->AttachAutoStalzone(outError);
     }
-    if (AttachByName("stalzonew.exe", outError)) return true;
-    if (AttachByName("stalzone.exe", outError)) return true;
+
+    std::string primaryErr;
+    if (AttachByName("stalzonew.exe", primaryErr)) {
+        outError.clear();
+        return true;
+    }
+    std::string secondaryErr;
+    if (AttachByName("stalzone.exe", secondaryErr)) {
+        outError.clear();
+        return true;
+    }
+    std::string tertiaryErr;
+    if (AttachByName("stalzoner.exe", tertiaryErr)) {
+        outError.clear();
+        return true;
+    }
+
+    // Preserve real OpenProcess errors (e.g. ERROR_ACCESS_DENIED when game is elevated or protected by AC).
+    std::string diagnosticErr;
+    auto recordIfSpecific = [&](const std::string& candidateErr) {
+        if (diagnosticErr.empty() && !candidateErr.empty() &&
+            candidateErr.find("is not running") == std::string::npos) {
+            diagnosticErr = candidateErr;
+        }
+    };
+    recordIfSpecific(primaryErr);
+    recordIfSpecific(secondaryErr);
+    recordIfSpecific(tertiaryErr);
 
     UniqueHandle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
     if (!snap.IsValid()) {
-        outError = "STALZONE process not running (failed to enumerate processes).";
+        outError = !diagnosticErr.empty()
+            ? diagnosticErr
+            : "STALZONE process not running (failed to enumerate processes: " +
+              FormatWin32ErrorMessage(GetLastError()) + ").";
         return false;
     }
 
     PROCESSENTRY32W entry{};
     entry.dwSize = sizeof(entry);
     if (!Process32FirstW(snap.Get(), &entry)) {
-        outError = "STALZONE process not running.";
+        outError = !diagnosticErr.empty() ? diagnosticErr : "STALZONE process not running.";
         return false;
     }
 
     std::uint32_t fallbackJvmPid = 0;
+    std::uint32_t matchedProcessWithoutJvmPid = 0;
+    std::string matchedProcessWithoutJvmName;
+    bool sawStalzoneCandidate = !diagnosticErr.empty();
     do {
         const std::string exeName = WideToUtf8(entry.szExeFile);
-        std::string lower = exeName;
-        for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        if (lower.find("stalzone") == std::string::npos &&
-            lower != "javaw.exe" && lower != "java.exe") {
+        const std::string lower = ToLowerAscii(exeName);
+        const bool isStalzoneName = (lower.find("stalzone") != std::string::npos);
+        if (!isStalzoneName && lower != "javaw.exe" && lower != "java.exe") {
             continue;
         }
+        if (isStalzoneName) sawStalzoneCandidate = true;
         std::string tmpErr;
         if (AttachByPid(entry.th32ProcessID, tmpErr)) {
             if (FindModule("jvm.dll").has_value()) {
-                std::string pathLower = processPath_;
-                for (char& ch : pathLower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                const std::string pathLower = ToLowerAscii(processPath_);
                 if (pathLower.find("stalzone") != std::string::npos) {
                     outError.clear();
                     return true;
                 }
                 if (fallbackJvmPid == 0) fallbackJvmPid = entry.th32ProcessID;
+            } else if (isStalzoneName && matchedProcessWithoutJvmPid == 0) {
+                matchedProcessWithoutJvmPid = entry.th32ProcessID;
+                matchedProcessWithoutJvmName = exeName;
             }
             Detach();
+        } else {
+            recordIfSpecific("Candidate '" + exeName + "' (PID=" + std::to_string(entry.th32ProcessID) + "): " + tmpErr);
         }
     } while (Process32NextW(snap.Get(), &entry));
 
-    if (fallbackJvmPid != 0) {
+    if (!sawStalzoneCandidate && fallbackJvmPid != 0) {
         return AttachByPid(fallbackJvmPid, outError);
     }
 
-    outError = "Target process 'stalzonew.exe' / 'stalzone.exe' (with jvm.dll) is not running. Start the game first.";
+    if (!diagnosticErr.empty()) {
+        outError = diagnosticErr;
+        return false;
+    }
+    if (matchedProcessWithoutJvmPid != 0) {
+        outError = "Found '" + matchedProcessWithoutJvmName + "' (PID=" +
+                   std::to_string(matchedProcessWithoutJvmPid) +
+                   "), but jvm.dll is not loaded yet (wait until game client finishes launching).";
+        return false;
+    }
+
+    outError = "Target process 'stalzonew.exe' / 'stalzone.exe' / 'stalzoner.exe' (with jvm.dll) is not running. Start the game first.";
     return false;
 }
 
 bool ProcessReader::AttachByPid(std::uint32_t pid, std::string& outError) {
+    if (mode_ == AccessMode::Custom) {
+        ClearPageCache();
+        if (custom_ && custom_->IsAttached()) {
+            outError.clear();
+            return true;
+        }
+        outError = "Custom memory accessor is not attached.";
+        return false;
+    }
     if (mode_ == AccessMode::DmaFpga) {
         ClearPageCache();
         if (!dma_) {
@@ -205,10 +291,17 @@ bool ProcessReader::AttachByPid(std::uint32_t pid, std::string& outError) {
         return dma_->AttachByPid(pid, outError);
     }
     Detach();
-    UniqueHandle proc(OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid));
+    UniqueHandle proc(OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!proc.IsValid()) {
+        proc.Reset(OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid));
+    }
     if (!proc.IsValid()) {
         const DWORD err = GetLastError();
-        outError = "OpenProcess(PID=" + std::to_string(pid) + ") failed (Win32 error " + std::to_string(err) + "). Run as Administrator if elevated.";
+        outError = "OpenProcess(PID=" + std::to_string(pid) + ") failed: " +
+                   FormatWin32ErrorMessage(err) + ".";
+        if (err == ERROR_ACCESS_DENIED) {
+            outError += " Local --rpm cannot read elevated or kernel-protected (e.g. EAC) processes; run elevated if needed, or use --dma from a 2nd PC.";
+        }
         return false;
     }
 
@@ -278,6 +371,9 @@ bool ProcessReader::ReadRaw(std::uintptr_t va, void* outBuf, std::size_t size) c
     if (outBuf == nullptr || size == 0 || !IsValidUserPtr(va)) {
         return false;
     }
+    if (mode_ == AccessMode::Custom) {
+        return custom_ != nullptr && custom_->ReadRaw(va, outBuf, size);
+    }
     if (mode_ == AccessMode::DmaFpga) {
         return dma_ != nullptr && dma_->ReadRaw(va, outBuf, size, true);
     }
@@ -301,6 +397,14 @@ bool ProcessReader::ReadPage(std::uintptr_t pageAlignedVa, std::uint8_t outPage[
     }
 
     std::uint8_t buf[4096]{};
+    if (mode_ == AccessMode::Custom) {
+        if (custom_ != nullptr && IsValidUserPtr(base) && custom_->ReadRaw(base, buf, 4096)) {
+            CachePageStore(base, buf);
+            std::memcpy(outPage, buf, 4096);
+            return true;
+        }
+        return false;
+    }
     if (mode_ == AccessMode::DmaFpga) {
         if (dma_ != nullptr && IsValidUserPtr(base) && dma_->ReadRaw(base, buf, 4096, false)) {
             CachePageStore(base, buf);
@@ -349,6 +453,9 @@ bool ProcessReader::ReadCached(std::uintptr_t va, void* outBuf, std::size_t size
 }
 
 std::optional<RemoteModuleInfo> ProcessReader::FindModule(std::string_view moduleName) const {
+    if (mode_ == AccessMode::Custom) {
+        return custom_ ? custom_->FindModule(moduleName) : std::nullopt;
+    }
     if (mode_ == AccessMode::DmaFpga) {
         return dma_ ? dma_->FindModule(moduleName) : std::nullopt;
     }
@@ -356,7 +463,13 @@ std::optional<RemoteModuleInfo> ProcessReader::FindModule(std::string_view modul
         return std::nullopt;
     }
 
-    UniqueHandle snap(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid_));
+    UniqueHandle snap;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        snap.Reset(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid_));
+        if (snap.IsValid()) break;
+        if (GetLastError() != ERROR_BAD_LENGTH) break;
+        Sleep(5);
+    }
     if (!snap.IsValid()) {
         return std::nullopt;
     }
@@ -386,7 +499,8 @@ std::optional<RemoteModuleInfo> ProcessReader::FindModule(std::string_view modul
                     const std::uintptr_t secVa = ntVa + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
                                                  nt->FileHeader.SizeOfOptionalHeader;
                     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
-                        const auto sec = Read<IMAGE_SECTION_HEADER>(secVa + static_cast<std::size_t>(i) * sizeof(IMAGE_SECTION_HEADER), false);
+                        const auto sec = Read<IMAGE_SECTION_HEADER>(
+                            secVa + static_cast<std::size_t>(i) * sizeof(IMAGE_SECTION_HEADER), false);
                         if (!sec.has_value()) {
                             continue;
                         }
@@ -413,6 +527,9 @@ std::optional<RemoteModuleInfo> ProcessReader::FindModule(std::string_view modul
 }
 
 std::vector<MemoryRegionInfo> ProcessReader::QueryRegions(std::uintptr_t minVa, std::uintptr_t maxVa) const {
+    if (mode_ == AccessMode::Custom) {
+        return custom_ ? custom_->QueryRegions(minVa, maxVa) : std::vector<MemoryRegionInfo>{};
+    }
     if (mode_ == AccessMode::DmaFpga) {
         return dma_ ? dma_->QueryRegions(minVa, maxVa) : std::vector<MemoryRegionInfo>{};
     }
@@ -449,6 +566,9 @@ std::vector<MemoryRegionInfo> ProcessReader::QueryRegions(std::uintptr_t minVa, 
 }
 
 std::optional<MemoryRegionInfo> ProcessReader::QueryRegionAt(std::uintptr_t va) const {
+    if (mode_ == AccessMode::Custom) {
+        return custom_ ? custom_->QueryRegionAt(va) : std::nullopt;
+    }
     if (mode_ == AccessMode::DmaFpga) {
         return dma_ ? dma_->QueryRegionAt(va) : std::nullopt;
     }
@@ -470,6 +590,9 @@ std::optional<MemoryRegionInfo> ProcessReader::QueryRegionAt(std::uintptr_t va) 
 }
 
 std::vector<std::uintptr_t> ProcessReader::EnumerateThreadTebs() const {
+    if (mode_ == AccessMode::Custom) {
+        return custom_ ? custom_->EnumerateThreadTebs() : std::vector<std::uintptr_t>{};
+    }
     if (mode_ == AccessMode::DmaFpga) {
         return dma_ ? dma_->EnumerateThreadTebs() : std::vector<std::uintptr_t>{};
     }
@@ -516,61 +639,22 @@ std::vector<std::uintptr_t> ProcessReader::EnumerateThreadTebs() const {
 }
 
 std::string ProcessReader::ComputeModuleFileSha256(const RemoteModuleInfo& mod) const {
+    if (mode_ == AccessMode::Custom) {
+        return custom_ ? custom_->ComputeModuleFileSha256(mod) : std::string{};
+    }
     if (mode_ == AccessMode::DmaFpga) {
         return dma_ ? dma_->ComputeModuleDigestSha256(mod) : std::string{};
     }
     if (mod.fullPath.empty()) {
         return {};
     }
-    const int wlen = MultiByteToWideChar(CP_UTF8, 0, mod.fullPath.data(), static_cast<int>(mod.fullPath.size()), nullptr, 0);
-    if (wlen <= 0) {
-        return {};
-    }
-    std::wstring wpath(static_cast<std::size_t>(wlen), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, mod.fullPath.data(), static_cast<int>(mod.fullPath.size()), wpath.data(), wlen);
-
-    UniqueHandle file(CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    if (!file.IsValid()) {
-        return {};
-    }
-
-    BCRYPT_ALG_HANDLE hAlg = nullptr;
-    BCRYPT_HASH_HANDLE hHash = nullptr;
-    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) {
-        return {};
-    }
-
-    DWORD hashObjLen = 0;
-    DWORD cbData = 0;
-    BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&hashObjLen), sizeof(DWORD), &cbData, 0);
-    std::vector<std::uint8_t> hashObj(hashObjLen);
-    std::uint8_t digest[32]{};
-
-    if (BCryptCreateHash(hAlg, &hHash, hashObj.data(), hashObjLen, nullptr, 0, 0) < 0) {
-        BCryptCloseAlgorithmProvider(hAlg, 0);
-        return {};
-    }
-
-    std::vector<std::uint8_t> buf(65536);
-    DWORD bytesRead = 0;
-    while (ReadFile(file.Get(), buf.data(), static_cast<DWORD>(buf.size()), &bytesRead, nullptr) != FALSE && bytesRead > 0) {
-        BCryptHashData(hHash, buf.data(), bytesRead, 0);
-    }
-    BCryptFinishHash(hHash, digest, 32, 0);
-    BCryptDestroyHash(hHash);
-    BCryptCloseAlgorithmProvider(hAlg, 0);
-
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(64);
-    for (std::uint8_t b : digest) {
-        out.push_back(kHex[b >> 4]);
-        out.push_back(kHex[b & 0xF]);
-    }
-    return out;
+    return ComputeFileSha256HexW(Utf8ToWide(mod.fullPath));
 }
 
 std::string ProcessReader::ComputeModulePeFingerprint(const RemoteModuleInfo& mod) const {
+    if (mode_ == AccessMode::Custom) {
+        return custom_ ? custom_->ComputeModulePeFingerprint(mod) : std::string{};
+    }
     if (mode_ == AccessMode::DmaFpga) {
         return dma_ ? dma_->ComputeModuleDigestSha256(mod) : std::string{};
     }
@@ -607,34 +691,7 @@ std::string ProcessReader::ComputeModulePeFingerprint(const RemoteModuleInfo& mo
     if (nSec > 0 && ReadRaw(secVa, secs.data(), nSec * sizeof(IMAGE_SECTION_HEADER))) {
         pushVal(secs.data(), secs.size() * sizeof(IMAGE_SECTION_HEADER));
     }
-
-    BCRYPT_ALG_HANDLE hAlg = nullptr;
-    BCRYPT_HASH_HANDLE hHash = nullptr;
-    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) {
-        return {};
-    }
-    DWORD hashObjLen = 0;
-    DWORD cbData = 0;
-    BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&hashObjLen), sizeof(DWORD), &cbData, 0);
-    std::vector<std::uint8_t> hashObj(hashObjLen);
-    std::uint8_t digest[32]{};
-    if (BCryptCreateHash(hAlg, &hHash, hashObj.data(), hashObjLen, nullptr, 0, 0) < 0) {
-        BCryptCloseAlgorithmProvider(hAlg, 0);
-        return {};
-    }
-    BCryptHashData(hHash, fingerprint.data(), static_cast<ULONG>(fingerprint.size()), 0);
-    BCryptFinishHash(hHash, digest, 32, 0);
-    BCryptDestroyHash(hHash);
-    BCryptCloseAlgorithmProvider(hAlg, 0);
-
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(64);
-    for (std::uint8_t b : digest) {
-        out.push_back(kHex[b >> 4]);
-        out.push_back(kHex[b & 0xF]);
-    }
-    return out;
+    return ComputeSha256Hex(fingerprint);
 }
 
 } // namespace szd

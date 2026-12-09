@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/MemoryAccessor.hpp"
+
 #include <Windows.h>
 #include <cstddef>
 #include <cstdint>
@@ -18,7 +20,8 @@ class DmaBackend;
 
 enum class AccessMode {
     LocalRpm,
-    DmaFpga
+    DmaFpga,
+    Custom
 };
 
 class UniqueHandle {
@@ -60,46 +63,19 @@ private:
     HANDLE handle_ = nullptr;
 };
 
-struct RemoteModuleInfo {
-    std::string name;
-    std::string fullPath;
-    std::uintptr_t base = 0;
-    std::size_t imageSize = 0;
-    std::uint32_t timeDateStamp = 0;
-    std::uintptr_t rdataStart = 0;
-    std::uintptr_t rdataEnd = 0;
-    std::uintptr_t textStart = 0;
-    std::uintptr_t textEnd = 0;
-};
-
-struct MemoryRegionInfo {
-    std::uintptr_t base = 0;
-    std::uintptr_t allocBase = 0;
-    std::size_t size = 0;
-    DWORD state = 0;
-    DWORD type = 0;
-    DWORD protect = 0;
-
-    [[nodiscard]] std::uintptr_t End() const noexcept { return base + size; }
-    [[nodiscard]] bool IsCommittedReadable() const noexcept {
-        if (state != MEM_COMMIT || (protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
-            return false;
-        }
-        const DWORD p = protect & 0xFFU;
-        return p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
-               p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
-    }
-};
-
 // Read-only external Windows process memory accessor with 4 KB page caching.
-// Supports both local ReadProcessMemory and remote universal MemProcFS/LeechCore DMA.
+// Supports local ReadProcessMemory, remote universal MemProcFS/LeechCore DMA, or custom/mock IMemoryAccessor.
 class ProcessReader {
 public:
     ProcessReader() noexcept;
+    explicit ProcessReader(std::shared_ptr<IMemoryAccessor> customAccessor) noexcept;
     ~ProcessReader();
 
     ProcessReader(const ProcessReader&) = delete;
     ProcessReader& operator=(const ProcessReader&) = delete;
+
+    void SetCustomAccessor(std::shared_ptr<IMemoryAccessor> customAccessor) noexcept;
+    void ClearCustomAccessor() noexcept;
 
     bool EnableDmaMode(
         std::string_view deviceArg,
@@ -159,6 +135,7 @@ private:
 
     AccessMode mode_ = AccessMode::LocalRpm;
     std::unique_ptr<DmaBackend> dma_;
+    std::shared_ptr<IMemoryAccessor> custom_;
     UniqueHandle process_;
     std::uint32_t pid_ = 0;
     std::string processPath_;

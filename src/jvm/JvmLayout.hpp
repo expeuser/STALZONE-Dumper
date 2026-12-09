@@ -15,6 +15,7 @@ struct JvmLayout {
     std::uint32_t version = 4;
 
     std::uint32_t narrowShift = 3;
+    std::uintptr_t narrowKlassBase = 0;
 
     std::uint32_t klassNext = 0;
     std::uint32_t klassLoaderData = 0;
@@ -72,7 +73,18 @@ struct JvmLayout {
     std::uint32_t fieldInitval = 0;
 
     std::uintptr_t classSpaceStart = 0;
+    std::uintptr_t classSpaceEnd = 0;
     std::uintptr_t classKlassVa = 0;
+
+    [[nodiscard]] std::uintptr_t ClassSpaceEnd() const noexcept {
+        if (classSpaceEnd > classSpaceStart) return classSpaceEnd;
+        return classSpaceStart != 0 ? (classSpaceStart + (1ULL << 30)) : 0;
+    }
+
+    [[nodiscard]] std::uintptr_t DecodeKlass(std::uint32_t narrowVal) const noexcept {
+        if (narrowVal == 0) return 0;
+        return narrowKlassBase + (static_cast<std::uintptr_t>(narrowVal) << narrowShift);
+    }
 
     [[nodiscard]] bool IsComplete() const noexcept {
         return klassMirror != 0 && mirrorKlass != 0 && klassSuper != 0 &&
@@ -95,6 +107,14 @@ bool DiscoverJvmLayout(
     const std::string& cachePath = "jvm_layout_cache.json",
     bool allowCache = true,
     bool verbose = true
+);
+
+bool SaveJvmLayoutCache(const std::string& path, const JvmLayout& layout);
+bool TryLoadJvmLayoutCache(
+    const std::string& path,
+    const std::string& expectedSha,
+    const std::string& expectedPeId,
+    JvmLayout& outLayout
 );
 
 void PrintJvmLayout(const JvmLayout& L);
