@@ -1,0 +1,72 @@
+name: Release Build & Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build -A x64 -DSZ_BUILD_TESTS=ON
+
+      - name: Build Release
+        run: cmake --build build --config Release -j 4
+
+      - name: Run Unit Tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Prepare Release Assets & Notes
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "build\Release\sz_dumper.exe" "dist\sz_dumper-$tag.exe" -Force
+          Copy-Item "README.md" "dist\README.md" -Force
+          Copy-Item "CHANGELOG.md" "dist\CHANGELOG.md" -Force
+
+          $lines = Get-Content CHANGELOG.md
+          $inSection = $false
+          $notes = @()
+          foreach ($line in $lines) {
+            if ($line -match "^## $([regex]::Escape($tag))\b") {
+              $inSection = $true
+              continue
+            }
+            if ($inSection -and $line -match "^## v") {
+              break
+            }
+            if ($inSection) {
+              $notes += $line
+            }
+          }
+          if ($notes.Count -eq 0) {
+            $notes = @("Release $tag", "", "See CHANGELOG.md for full details.")
+          }
+          $notes -join "`n" | Set-Content -Path "dist\release_notes.md" -Encoding UTF8
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $tag = $env:GITHUB_REF_NAME
+          $exists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+          $ErrorActionPreference = 'Stop'
+          if ($exists) {
+            gh release edit $tag --title $tag --notes-file "dist\release_notes.md"
+            gh release upload $tag "dist\sz_dumper-$tag.exe" "dist\CHANGELOG.md" "dist\README.md" --clobber
+          } else {
+            gh release create $tag "dist\sz_dumper-$tag.exe" "dist\CHANGELOG.md" "dist\README.md" --title $tag --notes-file "dist\release_notes.md"
+          }
