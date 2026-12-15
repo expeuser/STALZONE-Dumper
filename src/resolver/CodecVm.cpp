@@ -90,20 +90,23 @@ bool BytecodeDecoder::ExtractCoordCodecSteps(
             } else if (op == 0x81 &&
                        ((arena[a].kind == ExprKind::Shl && arena[b].kind == ExprKind::LShr) ||
                         (arena[a].kind == ExprKind::LShr && arena[b].kind == ExprKind::Shl))) {
-                const auto& shl = (arena[a].kind == ExprKind::Shl) ? arena[a] : arena[b];
-                const auto& shr = (arena[a].kind == ExprKind::LShr) ? arena[a] : arena[b];
+                const Expr shl = (arena[a].kind == ExprKind::Shl) ? arena[a] : arena[b];
+                const Expr shr = (arena[a].kind == ExprKind::LShr) ? arena[a] : arena[b];
+                if (shl.lhs != shr.lhs) return false;
                 if (arena[shl.rhs].kind != ExprKind::Const || arena[shr.rhs].kind != ExprKind::Const) return false;
                 const std::uint32_t lAmt = static_cast<std::uint32_t>(arena[shl.rhs].imm & 63U);
                 const std::uint32_t rAmt = static_cast<std::uint32_t>(arena[shr.rhs].imm & 63U);
                 if (lAmt + rAmt != 64U) return false;
                 arena.push_back(Expr{ ExprKind::Rol, lAmt, shl.lhs, -1 });
                 stack.push_back(static_cast<int>(arena.size() - 1));
-            } else {
+            } else if (op == 0x61 || op == 0x65 || op == 0x83 || op == 0x79 || op == 0x7D) {
                 const ExprKind ek = (op == 0x61) ? ExprKind::Add :
                                     (op == 0x65) ? ExprKind::Sub :
                                     (op == 0x83) ? ExprKind::Xor :
                                     (op == 0x79) ? ExprKind::Shl : ExprKind::LShr;
                 stack.push_back(mkBin(ek, a, b));
+            } else {
+                return false;
             }
         } else {
             return false;
@@ -221,8 +224,8 @@ bool BytecodeDecoder::ExtractFloatCipherSteps(
             } else if (op == 0x80 &&
                        ((arena[a].kind == ExprKind::Shl && arena[b].kind == ExprKind::LShr) ||
                         (arena[a].kind == ExprKind::LShr && arena[b].kind == ExprKind::Shl))) {
-                const auto& shl = (arena[a].kind == ExprKind::Shl) ? arena[a] : arena[b];
-                const auto& shr = (arena[a].kind == ExprKind::LShr) ? arena[a] : arena[b];
+                const Expr shl = (arena[a].kind == ExprKind::Shl) ? arena[a] : arena[b];
+                const Expr shr = (arena[a].kind == ExprKind::LShr) ? arena[a] : arena[b];
                 if (arena[shl.rhs].kind != ExprKind::Const || arena[shr.rhs].kind != ExprKind::Const) return false;
                 if (shl.lhs != shr.lhs) return false;
                 const std::uint32_t lAmt = arena[shl.rhs].imm & 31U;
@@ -230,12 +233,14 @@ bool BytecodeDecoder::ExtractFloatCipherSteps(
                 if (((lAmt + rAmt) & 31U) != 0U) return false;
                 arena.push_back(Expr{ ExprKind::Ror, rAmt, shr.lhs, -1 });
                 stack.push_back(static_cast<int>(arena.size() - 1));
-            } else {
+            } else if (op == 0x60 || op == 0x64 || op == 0x82 || op == 0x78 || op == 0x7C) {
                 const ExprKind ek = (op == 0x60) ? ExprKind::Add :
                                     (op == 0x64) ? ExprKind::Sub :
                                     (op == 0x82) ? ExprKind::Xor :
                                     (op == 0x78) ? ExprKind::Shl : ExprKind::LShr;
                 stack.push_back(mkBin(ek, a, b));
+            } else {
+                return false;
             }
         } else {
             return false;

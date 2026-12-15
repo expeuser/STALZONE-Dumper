@@ -50,9 +50,11 @@ public:
     [[nodiscard]] virtual std::uint32_t Pid() const noexcept = 0;
     [[nodiscard]] virtual std::string ProcessPath() const = 0;
     [[nodiscard]] virtual std::string ModeLabel() const = 0;
+    [[nodiscard]] virtual std::string ReadCommandLine() const { return {}; }
 
     [[nodiscard]] virtual bool ReadRaw(std::uintptr_t va, void* outBuf, std::size_t size) const = 0;
     [[nodiscard]] virtual std::optional<RemoteModuleInfo> FindModule(std::string_view moduleName) const = 0;
+    [[nodiscard]] virtual std::vector<RemoteModuleInfo> EnumerateModules() const { return {}; }
     [[nodiscard]] virtual std::vector<MemoryRegionInfo> QueryRegions(std::uintptr_t minVa, std::uintptr_t maxVa) const = 0;
     [[nodiscard]] virtual std::optional<MemoryRegionInfo> QueryRegionAt(std::uintptr_t va) const = 0;
     [[nodiscard]] virtual std::vector<std::uintptr_t> EnumerateThreadTebs() const = 0;

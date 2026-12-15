@@ -506,6 +506,8 @@ std::vector<DecodedInsn> BytecodeDecoder::Decode(
             d.stdOp = table_[sub].known ? table_[sub].stdOp : 0x00;
             d.length = static_cast<std::uint8_t>(w);
             d.intVal = ReadBe16(&code[cursor + 2]);
+            d.isLocalLoad = (d.stdOp >= 0x15 && d.stdOp <= 0x19);
+            d.isLocalStore = (d.stdOp >= 0x36 && d.stdOp <= 0x3A);
             out.push_back(std::move(d));
             lastStdOp = d.stdOp;
             cursor += w;

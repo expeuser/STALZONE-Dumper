@@ -24,6 +24,7 @@ public:
 
     std::uint32_t pid = 1337;
     std::string procPath = "C:\\Games\\STALZONE\\stalzonew.exe";
+    std::string commandLine;
     bool attached = true;
     std::vector<Segment> segments;
     std::vector<RemoteModuleInfo> modules;
@@ -68,6 +69,7 @@ public:
     std::uint32_t Pid() const noexcept override { return pid; }
     std::string ProcessPath() const override { return procPath; }
     std::string ModeLabel() const override { return "Mock (Offline)"; }
+    std::string ReadCommandLine() const override { return commandLine; }
 
     bool ReadRaw(std::uintptr_t va, void* outBuf, std::size_t size) const override {
         if (!attached || outBuf == nullptr || size == 0) return false;
@@ -96,6 +98,10 @@ public:
             if (EqualsIgnoreCaseAscii(m.name, moduleName)) return m;
         }
         return std::nullopt;
+    }
+
+    std::vector<RemoteModuleInfo> EnumerateModules() const override {
+        return modules;
     }
 
     std::vector<MemoryRegionInfo> QueryRegions(std::uintptr_t minVa, std::uintptr_t maxVa) const override {

@@ -3,9 +3,11 @@
 #include "common/StringUtil.hpp"
 #include "core/DmaInternal.hpp"
 #include "core/ProcessReader.hpp"
+#include "core/RenderDetector.hpp"
 #include "emu/RemoteEmulator.hpp"
 #include "jvm/JvmLayout.hpp"
 #include "jvm/JvmRuntime.hpp"
+#include "native/NativeAnalyzer.hpp"
 #include "resolver/ClassExporter.hpp"
 #include "resolver/SdkExporter.hpp"
 #include "resolver/StalzoneResolver.hpp"
@@ -526,6 +528,257 @@ void TestBytecodeDecoderModes() {
               pInsns[2].stdOp == 0x13 && pInsns[2].stringVal == "anchor" &&
               pInsns[3].stdOp == 0xB1,
           "BytecodeDecoder decodes fused aload_0+getfield and fast_aldc in permuted mode");
+
+    dec.LoadStandardJvmDefaults();
+    szd::JavaMethod mw{};
+    // wide iload 0x0105; wide istore 0x0106; return
+    mw.bytecodes = { 0xC4, 0x15, 0x01, 0x05, 0xC4, 0x36, 0x01, 0x06, 0xB1 };
+    const auto wInsns = dec.Decode(mw, nullptr);
+    Check(wInsns.size() == 3 &&
+              wInsns[0].stdOp == 0x15 && wInsns[0].isLocalLoad && wInsns[0].intVal == 0x0105 &&
+              wInsns[1].stdOp == 0x36 && wInsns[1].isLocalStore && wInsns[1].intVal == 0x0106,
+          "BytecodeDecoder sets local load/store flags and 16-bit slot for wide opcodes");
+}
+
+void TestCodecRegressionGuards() {
+    // ExtractCoordCodecSteps must reject unmatched shl.lhs != shr.lhs and non-constant lor
+    {
+        std::vector<szd::DecodedInsn> insns(9);
+        insns[0].stdOp = 0xB8; // start
+        insns[1].stdOp = 0x5C; // dup2
+        insns[2].stdOp = 0x10; insns[2].intVal = 7; // bipush 7
+        insns[3].stdOp = 0x79; // lshl (val << 7)
+        insns[4].stdOp = 0x09; insns[4].longVal = 99; // lconst_0 -> 99
+        insns[5].stdOp = 0x10; insns[5].intVal = 57; // bipush 57
+        insns[6].stdOp = 0x7D; // lushr (99 >>> 57) -> folded to Const, not LShr
+        insns[7].stdOp = 0x81; // lor -> should NOT be misclassified as LShr!
+        insns[8].stdOp = 0xB8; // end
+        std::vector<szd::CodecAluStep> steps;
+        Check(!szd::BytecodeDecoder::ExtractCoordCodecSteps(insns, 0, 8, steps),
+              "ExtractCoordCodecSteps rejects unrecognized non-const lor instead of LShr");
+    }
+
+    // ExtractFloatCipherSteps must reject non-const iand instead of misclassifying as LShr
+    {
+        std::vector<szd::DecodedInsn> insns(5);
+        insns[0].stdOp = 0xB8;
+        insns[0].memberRef = { true, true, false, "java/lang/Float", "floatToRawIntBits", "(F)I" };
+        insns[1].stdOp = 0x15; insns[1].isLocalLoad = true; insns[1].intVal = 2; // key
+        insns[2].stdOp = 0x7E; // iand
+        insns[3].stdOp = 0xB8;
+        insns[3].memberRef = { true, true, false, "java/lang/Float", "intBitsToFloat", "(I)F" };
+        std::vector<szd::CodecAluStep> steps;
+        Check(!szd::BytecodeDecoder::ExtractFloatCipherSteps(insns, 0x1234, steps),
+              "ExtractFloatCipherSteps rejects non-const iand instead of LShr");
+    }
+}
+
+void TestRenderAutoDetector() {
+    auto mkMod = [](const char* name) {
+        szd::RemoteModuleInfo m{};
+        m.name = name;
+        m.base = 0x7FF800000000ULL;
+        m.imageSize = 0x10000;
+        return m;
+    };
+
+    // 1. Native client with static opengl32.dll + dxgi.dll + d3d12.dll -> must pick DirectX 12
+    {
+        std::vector<szd::RemoteModuleInfo> mods{
+            mkMod("stalzoner.exe"), mkMod("dxgi.dll"), mkMod("opengl32.dll"), mkMod("d3d12.dll"), mkMod("dxcompiler.dll")
+        };
+        const auto res = szd::ClassifyEngineAndRender(
+            mods, "C:\\Games\\STALZONE\\stalzone_rust\\stalzoner.exe", "--graphics-api dx12");
+        Check(res.engine == szd::ClientEngine::NativeRust &&
+                  res.api == szd::RenderApi::DirectX12 && res.confidence >= 80,
+              "RenderDetector selects DirectX 12 on native client despite static opengl32.dll");
+    }
+
+    // 2. Native client switched to Vulkan
+    {
+        std::vector<szd::RemoteModuleInfo> mods{
+            mkMod("stalzoner.exe"), mkMod("dxgi.dll"), mkMod("opengl32.dll"), mkMod("vulkan-1.dll")
+        };
+        const auto res = szd::ClassifyEngineAndRender(
+            mods, "C:\\Games\\STALZONE\\stalzone_rust\\stalzoner.exe", "--graphics-api vulkan");
+        Check(res.engine == szd::ClientEngine::NativeRust && res.api == szd::RenderApi::Vulkan,
+              "RenderDetector selects Vulkan when vulkan-1.dll and --graphics-api vulkan are present");
+    }
+
+    // 3. Native client switched to OpenGL via cmdline
+    {
+        std::vector<szd::RemoteModuleInfo> mods{
+            mkMod("stalzoner.exe"), mkMod("dxgi.dll"), mkMod("opengl32.dll")
+        };
+        const auto res = szd::ClassifyEngineAndRender(
+            mods, "C:\\Games\\STALZONE\\stalzone_rust\\stalzoner.exe", "--graphics-api gl");
+        Check(res.engine == szd::ClientEngine::NativeRust && res.api == szd::RenderApi::OpenGL,
+              "RenderDetector selects OpenGL when --graphics-api gl is passed");
+    }
+
+    // 4. Legacy JVM client -> JvmHotSpot + OpenGL
+    {
+        std::vector<szd::RemoteModuleInfo> mods{
+            mkMod("stalzonew.exe"), mkMod("jvm.dll"), mkMod("opengl32.dll"), mkMod("lwjgl_opengl.dll")
+        };
+        const auto res = szd::ClassifyEngineAndRender(
+            mods, "C:\\Games\\STALZONE\\bin_ru\\win64\\java\\bin\\stalzonew.exe", "");
+        Check(res.engine == szd::ClientEngine::JvmHotSpot && res.api == szd::RenderApi::OpenGL,
+              "RenderDetector identifies legacy JVM client and OpenGL pipeline");
+    }
+
+    // 5. sc_render_backend config discovery in parent folder
+    const auto tmpDir = std::filesystem::temp_directory_path() / "sz_dumper_render_cfg_test";
+    const auto subDir = tmpDir / "stalzone_rust";
+    std::error_code ec;
+    std::filesystem::create_directories(subDir, ec);
+    {
+        std::ofstream cfg(tmpDir / "sc_render_backend", std::ios::trunc);
+        cfg << "vulkan\n";
+    }
+    std::string foundCfgPath;
+    const std::string foundApi = szd::FindRenderBackendConfigNear((subDir / "stalzoner.exe").string(), &foundCfgPath);
+    Check(foundApi == "vulkan" && !foundCfgPath.empty(),
+          "FindRenderBackendConfigNear locates sc_render_backend in parent game folder");
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+void TestNativeAnalyzerSyntheticPe() {
+    auto mock = std::make_shared<szd::test::MockMemoryAccessor>();
+    constexpr std::uintptr_t kBase = 0x7FF700000000ULL;
+    mock->procPath = "C:\\Games\\STALZONE\\stalzone_rust\\stalzoner.exe";
+    mock->commandLine = "\"C:\\Games\\STALZONE\\stalzone_rust\\stalzoner.exe\" --graphics-api vulkan";
+
+    constexpr std::uint32_t kTextRva = 0x1000;
+    constexpr std::uint32_t kRdataRva = 0x2000;
+    constexpr std::uint32_t kPdataRva = 0x4000;
+    constexpr std::uint32_t kImageSize = 0x5000;
+    mock->ReserveSpace(kBase, kImageSize, MEM_IMAGE, PAGE_EXECUTE_READ);
+
+    // Populate .rdata strings
+    std::vector<std::uint8_t> rdata(0x2000, 0);
+    auto putStr = [&](std::uint32_t off, std::string_view s) -> std::uint32_t {
+        std::memcpy(rdata.data() + off, s.data(), s.size());
+        return kRdataRva + off;
+    };
+    const std::uint32_t protosStrRva = putStr(0x0100, "Using the Protos UDP transport");
+    putStr(0x0180, "ProtosStreamStats");
+    putStr(0x0200, "exbo.network.packets.roxy.PacketRoxyProtosStats");
+    putStr(0x0280, "crates\\sr-client\\src\\world\\mod.rs");
+    putStr(0x0300, "struct Camera { view_projection: mat4x4<f32>, gl_view_projection: mat4x4<f32> } @group(0) @binding(0) var<uniform> camera: Camera;");
+    putStr(0x0450, "wgpu-hal\\src\\vulkan\\mod.rs");
+    putStr(0x0500, "Build 0.1.0 f6cbf167");
+
+    // CodeView RSDS block at rdata + 0x0600 (RVA = kRdataRva + 0x0600)
+    constexpr std::uint32_t kCvOff = 0x0600;
+    std::memcpy(rdata.data() + kCvOff, "RSDS", 4);
+    const std::uint8_t guid[16] = { 1,2,3,4, 5,6, 7,8, 9,10, 11,12,13,14,15,16 };
+    std::memcpy(rdata.data() + kCvOff + 4, guid, 16);
+    const std::uint32_t age = 1;
+    std::memcpy(rdata.data() + kCvOff + 20, &age, 4);
+    putStr(kCvOff + 24, "sr_client.pdb");
+
+    // Debug directory at rdata + 0x0700
+    constexpr std::uint32_t kDbgDirOff = 0x0700;
+    IMAGE_DEBUG_DIRECTORY dbg{};
+    dbg.Type = IMAGE_DEBUG_TYPE_CODEVIEW;
+    dbg.SizeOfData = 24 + 14;
+    dbg.AddressOfRawData = kRdataRva + kCvOff;
+    std::memcpy(rdata.data() + kDbgDirOff, &dbg, sizeof(dbg));
+    mock->WriteBytes(kBase + kRdataRva, rdata.data(), rdata.size(), MEM_IMAGE, PAGE_READONLY, kBase);
+
+    // Populate .pdata: single function [0x1000 .. 0x1040]
+    std::array<std::uint32_t, 3> rtFn{ 0x1000U, 0x1040U, 0x2800U };
+    mock->WriteBytes(kBase + kPdataRva, rtFn.data(), sizeof(rtFn), MEM_IMAGE, PAGE_READONLY, kBase);
+
+    // Populate .text at 0x1010: 48 8D 05 <disp32> (LEA RAX, [RIP + disp32] -> protosStrRva)
+    std::vector<std::uint8_t> text(0x100, 0x90);
+    constexpr std::uint32_t kInsnOff = 0x10;
+    const std::int32_t disp = static_cast<std::int32_t>(protosStrRva) - static_cast<std::int32_t>(kTextRva + kInsnOff + 6);
+    text[kInsnOff + 0] = 0x8D; // preceded by 0x48 at kInsnOff-1
+    text[kInsnOff - 1] = 0x48;
+    text[kInsnOff + 1] = 0x05;
+    std::memcpy(text.data() + kInsnOff + 2, &disp, 4);
+    mock->WriteBytes(kBase + kTextRva, text.data(), text.size(), MEM_IMAGE, PAGE_EXECUTE_READ, kBase);
+
+    // Build PE headers at kBase
+    IMAGE_DOS_HEADER dos{};
+    dos.e_magic = IMAGE_DOS_SIGNATURE;
+    dos.e_lfanew = 0x80;
+    mock->WriteVal(kBase, dos);
+
+    IMAGE_NT_HEADERS64 nt{};
+    nt.Signature = IMAGE_NT_SIGNATURE;
+    nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt.FileHeader.NumberOfSections = 3;
+    nt.FileHeader.TimeDateStamp = 0x6B19246A;
+    nt.FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt.OptionalHeader.ImageBase = kBase;
+    nt.OptionalHeader.SizeOfImage = kImageSize;
+    nt.OptionalHeader.AddressOfEntryPoint = kTextRva;
+    nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = kRdataRva + kDbgDirOff;
+    nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size = sizeof(IMAGE_DEBUG_DIRECTORY);
+    mock->WriteVal(kBase + 0x80, nt);
+
+    auto writeSec = [&](std::size_t idx, const char* nm, std::uint32_t va, std::uint32_t vsz) {
+        IMAGE_SECTION_HEADER s{};
+        std::memcpy(s.Name, nm, std::strlen(nm));
+        s.VirtualAddress = va;
+        s.Misc.VirtualSize = vsz;
+        const std::uintptr_t addr = kBase + 0x80 + sizeof(IMAGE_NT_HEADERS64) + idx * sizeof(IMAGE_SECTION_HEADER);
+        mock->WriteVal(addr, s);
+    };
+    writeSec(0, ".text", kTextRva, 0x100);
+    writeSec(1, ".rdata", kRdataRva, 0x2000);
+    writeSec(2, ".pdata", kPdataRva, 12);
+
+    szd::RemoteModuleInfo exeMod{};
+    exeMod.name = "stalzoner.exe";
+    exeMod.fullPath = mock->procPath;
+    exeMod.base = kBase;
+    exeMod.imageSize = kImageSize;
+    szd::RemoteModuleInfo vkMod{};
+    vkMod.name = "vulkan-1.dll";
+    vkMod.base = 0x7FF810000000ULL;
+    vkMod.imageSize = 0x10000;
+    mock->modules = { exeMod, vkMod };
+
+    szd::ProcessReader proc(mock);
+    szd::NativeAnalysisReport rep{};
+    std::string err;
+    const bool ok = szd::NativeAnalyzer::AnalyzeLiveProcess(proc, rep, err, true);
+    bool xrefMatched = false;
+    for (const auto& a : rep.anchors) {
+        if (a.roleKey == "Protos.Transport" && a.funcBeginRva == 0x1000 && a.insnRva == kTextRva + kInsnOff) {
+            xrefMatched = true;
+        }
+    }
+    Check(ok && rep.pdbName == "sr_client.pdb" &&
+              rep.render.engine == szd::ClientEngine::NativeRust &&
+              rep.render.api == szd::RenderApi::Vulkan &&
+              rep.wgslUniforms.size() == 1 &&
+              rep.protosPackets.size() == 1 &&
+              rep.crates.size() == 1 &&
+              xrefMatched,
+          "NativeAnalyzer extracts PDB, Vulkan render API, WGSL Camera, Protos, crates, and .pdata XREF");
+
+    const std::filesystem::path tmpDir = std::filesystem::temp_directory_path();
+    const std::string hppPath = (tmpDir / "sz_test_native_sdk.hpp").string();
+    const std::string jsonPath = (tmpDir / "sz_test_native_rep.json").string();
+    const bool hdrOk = szd::NativeAnalyzer::WriteCppSdkHeader(hppPath, rep);
+    const bool jsonOk = szd::NativeAnalyzer::WriteJsonReport(jsonPath, rep);
+    std::string hppContent;
+    if (std::ifstream in(hppPath); in) {
+        hppContent.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+    Check(hdrOk && jsonOk &&
+              hppContent.find("RenderApi::Vulkan") != std::string::npos &&
+              hppContent.find("Protos_Transport_Func = 0x1000U") != std::string::npos,
+          "NativeAnalyzer writes C++20 SDK header and JSON report with resolved Vulkan and Protos RVA");
+    std::error_code ec;
+    std::filesystem::remove(hppPath, ec);
+    std::filesystem::remove(jsonPath, ec);
 }
 
 } // namespace
@@ -543,6 +796,9 @@ int main() {
     TestDmaMemoryMapParsers();
     TestJvmLayoutCacheAndRuntimeMock();
     TestBytecodeDecoderModes();
+    TestCodecRegressionGuards();
+    TestRenderAutoDetector();
+    TestNativeAnalyzerSyntheticPe();
     std::printf("Summary: %d passed, %d failed\n", gPassed, gFailed);
     return gFailed == 0 ? 0 : 1;
 }

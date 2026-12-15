@@ -443,7 +443,7 @@ bool DmaBackend::AttachAutoStalzone(std::string& outError) {
         if (name.find("stalzone") == std::string::npos && name.find("java") == std::string::npos) continue;
         std::string tmpErr;
         if (AttachByPid(static_cast<std::uint32_t>(candPid), tmpErr)) {
-            if (FindModule("jvm.dll").has_value()) {
+            if (FindModule("jvm.dll").has_value() || name.find("stalzone") != std::string::npos) {
                 outError.clear();
                 return true;
             }
@@ -451,7 +451,7 @@ bool DmaBackend::AttachAutoStalzone(std::string& outError) {
         }
     }
 
-    outError = "STALZONE process ('stalzonew.exe' / 'stalzone.exe' with jvm.dll) not found on Target PC over DMA.";
+    outError = "STALZONE process ('stalzonew.exe' / 'stalzone.exe' / 'stalzoner.exe') not found on Target PC over DMA.";
     return false;
 }
 
@@ -490,6 +490,23 @@ std::string DmaBackend::ProcessPath() const {
     if (impl_ == nullptr) return {};
     std::scoped_lock lock(impl_->mutex);
     return impl_->processPath;
+}
+
+std::string DmaBackend::ReadCommandLine() const {
+    if (impl_ == nullptr) return {};
+    std::scoped_lock lock(impl_->mutex);
+    if (impl_->handle == nullptr || !impl_->api.IsLoaded() || impl_->pid == 0) return {};
+    std::string cmd;
+    char pbuf[96]{};
+    std::snprintf(pbuf, sizeof(pbuf), "\\pid\\%u\\win-cmdline.txt", impl_->pid);
+    if (!impl_->ReadVfsText(pbuf, cmd, 8192)) {
+        std::snprintf(pbuf, sizeof(pbuf), "\\pid\\%u\\win\\cmdline.txt", impl_->pid);
+        (void)impl_->ReadVfsText(pbuf, cmd, 8192);
+    }
+    while (!cmd.empty() && (cmd.back() == '\r' || cmd.back() == '\n' || cmd.back() == ' ')) {
+        cmd.pop_back();
+    }
+    return cmd;
 }
 
 bool DmaBackend::ReadRaw(std::uintptr_t va, void* outBuf, std::size_t size, bool noCache) const {
@@ -630,6 +647,94 @@ std::optional<RemoteModuleInfo> DmaBackend::FindModule(std::string_view moduleNa
         }
     }
     return info;
+}
+
+std::vector<RemoteModuleInfo> DmaBackend::EnumerateModules() const {
+    std::vector<RemoteModuleInfo> out;
+    if (impl_ == nullptr) return out;
+    std::uint32_t pid = 0;
+    std::string modText;
+    {
+        std::scoped_lock lock(impl_->mutex);
+        if (impl_->handle == nullptr || !impl_->api.IsLoaded() || impl_->pid == 0) return out;
+        pid = impl_->pid;
+        char mbuf[96]{};
+        for (const char* fmt : {
+                "\\pid\\%u\\modules\\modules.txt",
+                "pid\\%u\\modules\\modules.txt",
+                "\\pid\\%u\\win\\modules\\modules.txt" }) {
+            std::snprintf(mbuf, sizeof(mbuf), fmt, pid);
+            if (impl_->ReadVfsText(mbuf, modText, 2ULL * 1024ULL * 1024ULL)) break;
+        }
+    }
+
+    std::unordered_set<std::string> seenNames;
+    if (!modText.empty()) {
+        std::size_t pos = 0;
+        while (pos < modText.size()) {
+            std::size_t nl = modText.find('\n', pos);
+            if (nl == std::string_view::npos) nl = modText.size();
+            const std::string_view line = TrimAscii(std::string_view(modText).substr(pos, nl - pos));
+            pos = nl + 1;
+            if (line.empty() || line.front() == '#' || line.front() == '-') continue;
+            const auto toks = SplitWhitespace(line);
+            if (toks.size() < 3) continue;
+
+            std::uintptr_t base = 0;
+            std::size_t imgSize = 0;
+            std::string modName;
+            std::string fullPath;
+            for (std::size_t ti = 0; ti < toks.size(); ++ti) {
+                std::uint64_t val = 0;
+                if (base == 0 && toks[ti].size() >= 6 && ParseHexU64(toks[ti], val) && val >= 0x10000ULL) {
+                    base = static_cast<std::uintptr_t>(val);
+                    continue;
+                }
+                if (base != 0 && imgSize == 0 && toks[ti] != "+" && toks[ti] != "-" && ParseHexU64(toks[ti], val)) {
+                    if (val > 0 && val <= 0x20000000ULL) {
+                        imgSize = static_cast<std::size_t>(val);
+                        continue;
+                    }
+                }
+                const std::string lowTok = ToLowerAscii(toks[ti]);
+                if (modName.empty() &&
+                    (lowTok.ends_with(".dll") || lowTok.ends_with(".exe") || lowTok.ends_with(".sys"))) {
+                    modName = toks[ti];
+                } else if (!modName.empty() && fullPath.empty() &&
+                           (toks[ti].find('\\') != std::string::npos || toks[ti].find('/') != std::string::npos)) {
+                    fullPath = toks[ti];
+                }
+            }
+            if (base != 0 && !modName.empty()) {
+                const std::string key = ToLowerAscii(modName);
+                if (seenNames.insert(key).second) {
+                    RemoteModuleInfo info{};
+                    info.name = std::move(modName);
+                    info.fullPath = std::move(fullPath);
+                    info.base = base;
+                    info.imageSize = imgSize;
+                    out.push_back(std::move(info));
+                }
+            }
+        }
+    }
+
+    // Ensure critical JVM & graphics runtime modules are probed directly even if VFS text differs.
+    static constexpr const char* kProbeModules[] = {
+        "ntdll.dll", "jvm.dll",
+        "d3d12.dll", "d3d12core.dll", "d3d11.dll", "dxgi.dll",
+        "dxcompiler.dll", "dxil.dll", "vulkan-1.dll", "opengl32.dll",
+        "glfw3_64.dll", "lwjgl_opengl.dll", "lwjgl_vulkan.dll"
+    };
+    for (const char* name : kProbeModules) {
+        const std::string key = ToLowerAscii(name);
+        if (seenNames.count(key)) continue;
+        if (auto m = FindModule(name)) {
+            seenNames.insert(key);
+            out.push_back(std::move(*m));
+        }
+    }
+    return out;
 }
 
 std::vector<MemoryRegionInfo> DmaBackend::QueryRegions(std::uintptr_t minVa, std::uintptr_t maxVa) const {

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 cmake_policy(SET CMP0091 NEW)
 
-project(sz_dumper VERSION 3.2.0 LANGUAGES CXX)
+project(sz_dumper VERSION 3.3.0 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "sz_dumper targets Windows x64 only.")
@@ -44,8 +44,12 @@ set(SZ_DUMPER_COMMON_SOURCES
     src/core/MemoryAccessor.hpp
     src/core/ProcessReader.hpp
     src/core/ProcessReader.cpp
+    src/core/RenderDetector.hpp
+    src/core/RenderDetector.cpp
     src/emu/RemoteEmulator.hpp
     src/emu/RemoteEmulator.cpp
+    src/native/NativeAnalyzer.hpp
+    src/native/NativeAnalyzer.cpp
     src/jvm/JvmConstantPool.cpp
     src/jvm/JvmLayout.hpp
     src/jvm/JvmLayoutCache.cpp

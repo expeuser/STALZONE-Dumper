@@ -97,6 +97,7 @@ public:
     [[nodiscard]] bool IsAttached() const noexcept;
     [[nodiscard]] std::uint32_t Pid() const noexcept;
     [[nodiscard]] std::string ProcessPath() const;
+    [[nodiscard]] std::string ReadCommandLine() const;
 
     void ClearPageCache() noexcept {
         pageCache_.clear();
@@ -119,6 +120,7 @@ public:
     }
 
     [[nodiscard]] std::optional<RemoteModuleInfo> FindModule(std::string_view moduleName) const;
+    [[nodiscard]] std::vector<RemoteModuleInfo> EnumerateModules() const;
     [[nodiscard]] std::vector<MemoryRegionInfo> QueryRegions(std::uintptr_t minVa = 0, std::uintptr_t maxVa = 0x00007FFFFFFFFFFFULL) const;
     [[nodiscard]] std::optional<MemoryRegionInfo> QueryRegionAt(std::uintptr_t va) const;
     [[nodiscard]] std::vector<std::uintptr_t> EnumerateThreadTebs() const;

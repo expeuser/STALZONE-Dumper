@@ -1,9 +1,11 @@
 #include "core/ProcessReader.hpp"
 #include "core/DmaBackend.hpp"
+#include "core/RenderDetector.hpp"
 #include "common/StringUtil.hpp"
 #include "emu/RemoteEmulator.hpp"
 #include "jvm/JvmLayout.hpp"
 #include "jvm/JvmRuntime.hpp"
+#include "native/NativeAnalyzer.hpp"
 #include "resolver/ClassExporter.hpp"
 #include "resolver/SdkExporter.hpp"
 #include "resolver/StalzoneResolver.hpp"
@@ -48,6 +50,8 @@ struct CliOptions {
     std::string dmaDevice = "auto";
     std::string dmaMemmap;
     std::string procName;
+    std::string offlineBinPath;
+    bool forceNative = false;
     std::uint32_t pid = 0;
     std::string classFilter;
     bool listClasses = false;
@@ -90,18 +94,20 @@ void PauseIfOwnConsole() noexcept {
 
 void PrintHelp(const char* argv0) {
     std::printf(
-        "sz_dumper v3.2.0 - External Dual-Mode STALZONE JVM Dumper & Resolver (CLI)\n"
+        "sz_dumper v3.3.0 - External Dual-Engine (JVM + Native Rust) STALZONE Dumper (CLI)\n"
         "Usage: %s [options]\n\n"
-        "Access backend (dual-mode):\n"
+        "Access backend (dual-mode + offline PE):\n"
         "  --rpm                 Standard local ReadProcessMemory mode (default with CLI flags)\n"
         "  --dma [device]        Universal DMA mode via MemProcFS/LeechCore (default: auto-probe\n"
         "                        CaptainDMA 35T/75T/100T, ScreamerM2, Squirrel, Enigma X1, ZDMA,\n"
         "                        StarkDMA, RaptorDMA, SP605/AC701, FT2232H, USB3380; aliases:\n"
         "                        fpga, algo0..3, ft2232h, usb3380, rawudp://<ip>:<port>, etc.)\n"
         "  --device <arg>        Explicit LeechCore/MemProcFS device string (implies --dma)\n"
-        "  --memmap <path|auto>  Physical memory map file (mmap.txt) or 'auto' for MemProcFS\n\n"
+        "  --memmap <path|auto>  Physical memory map file (mmap.txt) or 'auto' for MemProcFS\n"
+        "  --bin [path|auto]     Offline PE analysis of native client (e.g. stalzoner.exe without EAC/process)\n"
+        "  --native              Force native non-JVM analyzer mode (auto-detected by default)\n\n"
         "Target selection:\n"
-        "  --proc <name.exe>     Process name to attach (default: auto stalzonew.exe / stalzone.exe / stalzoner.exe / jvm.dll)\n"
+        "  --proc <name.exe>     Process name to attach (default: auto stalzonew.exe / stalzone.exe / stalzoner.exe)\n"
         "  --pid <pid>           Attach directly by decimal or hex PID\n\n"
         "Modes & inspection:\n"
         "  --classes [substr]    List all loaded classes across ClassLoaders (optional case-insensitive filter)\n"
@@ -164,6 +170,14 @@ bool ParseArgs(int argc, char** argv, CliOptions& opts, std::string& outErr) {
                 return false;
             }
             opts.procName = argv[++i];
+        } else if (arg == "--bin") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                opts.offlineBinPath = argv[++i];
+            } else {
+                opts.offlineBinPath = "auto";
+            }
+        } else if (arg == "--native") {
+            opts.forceNative = true;
         } else if (arg == "--pid") {
             if (i + 1 >= argc) {
                 outErr = "--pid requires an argument";
@@ -541,16 +555,110 @@ bool IsCurrentProcessElevated() noexcept {
     return ok != FALSE && elev.TokenIsElevated != 0;
 }
 
+void ResolveOutputPaths(CliOptions& opts) {
+    opts.cachePath = ResolveExeRelative(opts.cachePath);
+    opts.outReportPath = ResolveExeRelative(opts.outReportPath);
+    opts.outTextPath = ResolveExeRelative(opts.outTextPath);
+    opts.outHppPath = ResolveExeRelative(opts.outHppPath);
+    opts.outStringsPath = ResolveExeRelative(opts.outStringsPath);
+    opts.dumpClassesDir = ResolveExeRelative(opts.dumpClassesDir);
+    opts.collectCachePath = ResolveExeRelative(opts.collectCachePath);
+}
+
+int ExecuteNativePipeline(
+    const CliOptions& opts,
+    std::uint32_t pid,
+    const szd::NativeAnalysisReport& nativeRep
+) {
+    if (!opts.grepNeedle.empty()) {
+        const std::size_t hits = szd::NativeAnalyzer::RunGrep(nativeRep, opts.grepNeedle, 120);
+        std::printf("[grep] native matches=%zu (capped at 120)\n", hits);
+        return 0;
+    }
+
+    szd::NativeAnalyzer::PrintSummary(nativeRep);
+
+    if (!opts.noReport) {
+        if (szd::NativeAnalyzer::WriteJsonReport(opts.outReportPath, nativeRep)) {
+            std::printf("[out] wrote %s\n", opts.outReportPath.c_str());
+        } else {
+            std::fprintf(stderr, "[out] failed to write %s\n", opts.outReportPath.c_str());
+        }
+        if (szd::NativeAnalyzer::WriteTextReport(opts.outTextPath, pid, nativeRep)) {
+            std::printf("[out] wrote %s\n", opts.outTextPath.c_str());
+        } else {
+            std::fprintf(stderr, "[out] failed to write %s\n", opts.outTextPath.c_str());
+        }
+        if (szd::NativeAnalyzer::WriteCppSdkHeader(opts.outHppPath, nativeRep)) {
+            std::printf("[out] wrote %s\n", opts.outHppPath.c_str());
+        } else {
+            std::fprintf(stderr, "[out] failed to write %s\n", opts.outHppPath.c_str());
+        }
+    }
+
+    if (!opts.noReport && opts.dumpStrings && !nativeRep.interestingStrings.empty()) {
+        if (szd::NativeAnalyzer::WriteStringsFile(opts.outStringsPath, nativeRep)) {
+            std::printf("[out] wrote %s (%zu strings)\n",
+                        opts.outStringsPath.c_str(), nativeRep.interestingStrings.size());
+        }
+    }
+
+    bool verifyOk = true;
+    if (opts.verify) {
+        verifyOk = szd::NativeAnalyzer::RunVerify(nativeRep);
+    }
+    return verifyOk ? 0 : 7;
+}
+
 int RunDiagnosticsMode(const CliOptions& opts) {
     std::ostringstream rep;
     auto logLine = [&](const std::string& line) {
         std::printf("%s\n", line.c_str());
         rep << line << "\n";
     };
+    auto flushDiag = [&]() {
+        if (!opts.noReport) {
+            const std::string diagPath = ResolveExeRelative(opts.outDiagPath);
+            std::ofstream out(diagPath, std::ios::trunc);
+            if (out) {
+                out << rep.str();
+                std::printf("[diag] wrote %s\n", diagPath.c_str());
+            }
+        }
+    };
 
-    logLine("==================== sz_dumper v3.2.0 DIAGNOSTICS ====================");
+    logLine("==================== sz_dumper v3.3.0 DIAGNOSTICS ====================");
     logLine(std::string("ElevatedToken    : ") + (IsCurrentProcessElevated() ? "YES" : "NO"));
     logLine(std::string("DmaRuntimeReady  : ") + (szd::IsDmaRuntimeAvailable() ? "YES" : "NO (DLLs missing)"));
+
+    if (!opts.offlineBinPath.empty()) {
+        std::string binPath = opts.offlineBinPath;
+        if (binPath == "auto" || binPath == "AUTO") {
+            binPath = szd::FindDefaultNativeBinaryOnDisk();
+        }
+        logLine("RequestedBackend : Offline PE (" + (binPath.empty() ? std::string("<not found>") : RedactUserPath(binPath)) + ")");
+        szd::NativeAnalysisReport nrep{};
+        std::string err;
+        if (binPath.empty() || !szd::NativeAnalyzer::AnalyzeOfflineFile(binPath, nrep, err, true)) {
+            logLine("OfflinePeAnalyze : FAIL -> " + (err.empty() ? std::string("stalzoner.exe not found on disk") : err));
+            flushDiag();
+            return 2;
+        }
+        logLine("EngineDetect     : " + nrep.render.engineName + " (" + nrep.render.engineEvidence + ")");
+        logLine("RenderAutoDetect : " + nrep.render.apiLabel + " [" + nrep.render.apiName + "] conf=" +
+                std::to_string(nrep.render.confidence) + "%");
+        if (!nrep.pdbName.empty()) {
+            logLine("PdbCodeView      : " + nrep.pdbName + " GUID=" + nrep.pdbGuid);
+        }
+        logLine("PdataFunctions   : " + std::to_string(nrep.pdataFunctionCount));
+        logLine("WgslCameraBlocks : " + std::to_string(nrep.wgslUniforms.size()));
+        logLine("ProtosAnchors    : packets=" + std::to_string(nrep.protosPackets.size()) +
+                " stats=" + std::to_string(nrep.protosStats.size()));
+        logLine("======================================================================");
+        flushDiag();
+        return 0;
+    }
+
     logLine(std::string("RequestedBackend : ") + (opts.useDma ? ("DMA (" + opts.dmaDevice + ")") : "RPM (Local PC)"));
 
     szd::ProcessReader proc;
@@ -564,10 +672,7 @@ int RunDiagnosticsMode(const CliOptions& opts) {
         }
         if (!proc.EnableDmaMode(opts.dmaDevice, err, false, resolvedMemmap)) {
             logLine("DmaConnect       : FAIL -> " + err);
-            if (!opts.noReport) {
-                std::ofstream out(ResolveExeRelative(opts.outDiagPath), std::ios::trunc);
-                if (out) out << rep.str();
-            }
+            flushDiag();
             return 2;
         }
         logLine("DmaConnect       : OK (" + proc.ModeLabel() + ")");
@@ -580,36 +685,55 @@ int RunDiagnosticsMode(const CliOptions& opts) {
 
     if (!attached) {
         logLine("ProcessAttach    : FAIL -> " + err);
-        if (!opts.noReport) {
-            std::ofstream out(ResolveExeRelative(opts.outDiagPath), std::ios::trunc);
-            if (out) out << rep.str();
+        if (const std::string fallbackBin = szd::FindDefaultNativeBinaryOnDisk(); !fallbackBin.empty()) {
+            logLine("OfflineFallback  : Available -> --bin \"" + RedactUserPath(fallbackBin) + "\"");
         }
+        flushDiag();
         return 2;
     }
 
     logLine("ProcessAttach    : OK pid=" + std::to_string(proc.Pid()) +
             " path=" + RedactUserPath(proc.ProcessPath()));
 
+    const auto renderInfo = szd::DetectLiveEngineAndRender(proc);
+    logLine("EngineDetect     : " + renderInfo.engineName + " (" + renderInfo.engineEvidence + ")");
+    logLine("RenderAutoDetect : " + renderInfo.apiLabel + " [" + renderInfo.apiName + "] conf=" +
+            std::to_string(renderInfo.confidence) + "%");
+    if (!renderInfo.commandLineApi.empty()) {
+        logLine("CmdLineApi       : --graphics-api " + renderInfo.commandLineApi);
+    }
+    if (!renderInfo.configFileApi.empty()) {
+        logLine("ConfigRenderApi  : " + renderInfo.configFileApi + " (" + RedactUserPath(renderInfo.configFilePath) + ")");
+    }
+
     const auto jvmOpt = proc.FindModule("jvm.dll");
-    if (!jvmOpt.has_value()) {
+    if (!jvmOpt.has_value() || opts.forceNative) {
         const auto ntdllOpt = proc.FindModule("ntdll.dll");
-        std::string reason = "jvm.dll not loaded in process";
         if (!ntdllOpt.has_value()) {
-            reason += " (module enumeration failed - handle access may be stripped by anti-cheat/OS)";
-        } else {
-            std::uint16_t mz = 0;
-            if (!proc.ReadRaw(ntdllOpt->base, &mz, sizeof(mz)) || mz != IMAGE_DOS_SIGNATURE) {
-                reason += " (ntdll.dll enumerated, but ReadProcessMemory failed - handle rights stripped by protection)";
-            } else {
-                reason += " (target appears to be a native non-JVM build such as DX12 stalzoner.exe; sz_dumper requires the JVM client)";
-            }
+            logLine("MemoryAccess     : FAIL -> module enumeration failed (handle may be stripped by anti-cheat/OS)");
+            flushDiag();
+            return 3;
         }
-        logLine("JvmModule        : FAIL -> " + reason);
-        if (!opts.noReport) {
-            std::ofstream out(ResolveExeRelative(opts.outDiagPath), std::ios::trunc);
-            if (out) out << rep.str();
+        std::uint16_t mz = 0;
+        if (!proc.ReadRaw(ntdllOpt->base, &mz, sizeof(mz)) || mz != IMAGE_DOS_SIGNATURE) {
+            logLine("MemoryAccess     : FAIL -> ntdll.dll enumerated, but ReadRaw failed (handle rights stripped by protection/EAC; use --dma or --bin)");
+            flushDiag();
+            return 3;
         }
-        return 3;
+        szd::NativeAnalysisReport nrep{};
+        if (!szd::NativeAnalyzer::AnalyzeLiveProcess(proc, nrep, err, true)) {
+            logLine("NativeAnalyze    : FAIL -> " + err);
+            flushDiag();
+            return 3;
+        }
+        logLine("NativeAnalyze    : OK (pdb=" + (nrep.pdbName.empty() ? std::string("<none>") : nrep.pdbName) +
+                ", pdata_funcs=" + std::to_string(nrep.pdataFunctionCount) +
+                ", wgsl_camera=" + std::to_string(nrep.wgslUniforms.size()) +
+                ", protos_pkts=" + std::to_string(nrep.protosPackets.size()) +
+                ", crates=" + std::to_string(nrep.crates.size()) + ")");
+        logLine("======================================================================");
+        flushDiag();
+        return 0;
     }
 
     const std::string sha = proc.ComputeModuleFileSha256(*jvmOpt);
@@ -631,10 +755,7 @@ int RunDiagnosticsMode(const CliOptions& opts) {
     const std::string cachePath = ResolveExeRelative(opts.cachePath);
     if (!szd::DiscoverJvmLayout(proc, emu, layout, err, cachePath, opts.allowCache, opts.verbose)) {
         logLine("LayoutDiscovery  : FAIL -> " + err);
-        if (!opts.noReport) {
-            std::ofstream out(ResolveExeRelative(opts.outDiagPath), std::ios::trunc);
-            if (out) out << rep.str();
-        }
+        flushDiag();
         return 4;
     }
     logLine("LayoutDiscovery  : OK (shift=" + std::to_string(layout.narrowShift) +
@@ -645,10 +766,7 @@ int RunDiagnosticsMode(const CliOptions& opts) {
     szd::JvmRuntime rt(proc, emu, layout);
     if (!rt.Initialize(err)) {
         logLine("JvmRuntimeInit   : FAIL -> " + err);
-        if (!opts.noReport) {
-            std::ofstream out(ResolveExeRelative(opts.outDiagPath), std::ios::trunc);
-            if (out) out << rep.str();
-        }
+        flushDiag();
         return 5;
     }
     logLine("JvmRuntimeInit   : OK (classes=" + std::to_string(rt.Classes().size()) + ")");
@@ -659,14 +777,7 @@ int RunDiagnosticsMode(const CliOptions& opts) {
             (decOk ? (decoder.IsUsingStandardOpcodes() ? " (standard JVM opcodes)" : " (STALZONE permuted opcodes)") : ""));
     logLine("======================================================================");
 
-    if (!opts.noReport) {
-        const std::string diagPath = ResolveExeRelative(opts.outDiagPath);
-        std::ofstream out(diagPath, std::ios::trunc);
-        if (out) {
-            out << rep.str();
-            std::printf("[diag] wrote %s\n", diagPath.c_str());
-        }
-    }
+    flushDiag();
     return decOk ? 0 : 6;
 }
 
@@ -694,18 +805,19 @@ int main(int argc, char** argv) {
         return rc;
     }
 
-    // Bare launch in an interactive console offers a quick choice between Standard (RPM) and universal DMA.
-    if (argc == 1 && !opts.modeExplicit && _isatty(_fileno(stdin)) != 0) {
+    // Bare launch in an interactive console offers a quick choice between Standard (RPM), DMA, and Offline PE.
+    if (argc == 1 && !opts.modeExplicit && opts.offlineBinPath.empty() && _isatty(_fileno(stdin)) != 0) {
         const bool dmaReady = szd::IsDmaRuntimeAvailable();
         std::printf(
             "====================================================================\n"
-            "  sz_dumper v3.2.0 - External STALZONE JVM Dumper (Dual-Mode)\n"
+            "  sz_dumper v3.3.0 - Dual-Engine STALZONE Dumper (JVM + Native)\n"
             "====================================================================\n"
-            "  [1] Standard (Local PC / ReadProcessMemory)\n"
-            "  [2] DMA      (2nd PC / Universal FPGA & LeechCore Boards) [%s]\n"
+            "  [1] Standard   (Local PC / ReadProcessMemory, auto JVM/Native)\n"
+            "  [2] DMA        (2nd PC / Universal FPGA & LeechCore Boards) [%s]\n"
             "      Boards: CaptainDMA 35T/75T/100T, ScreamerM2, PCIeSquirrel,\n"
             "              Enigma X1, ZDMA, StarkDMA, RaptorDMA, FT2232H, USB3380\n"
-            "Select mode [1/2, Enter=1]: ",
+            "  [3] Offline PE (Analyze native stalzoner.exe on disk, no EAC needed)\n"
+            "Select mode [1/2/3, Enter=1]: ",
             dmaReady ? "runtime: ready" : "runtime: DLLs missing");
         std::fflush(stdout);
         std::string line;
@@ -720,9 +832,37 @@ int main(int argc, char** argv) {
                 if (std::getline(std::cin, devLine) && !devLine.empty()) {
                     opts.dmaDevice = devLine;
                 }
+            } else if (!line.empty() && line.front() == '3') {
+                opts.offlineBinPath = "auto";
             }
         }
         std::printf("\n");
+    }
+
+    ResolveOutputPaths(opts);
+
+    if (!opts.offlineBinPath.empty()) {
+        std::string binPath = opts.offlineBinPath;
+        if (binPath == "auto" || binPath == "AUTO") {
+            binPath = szd::FindDefaultNativeBinaryOnDisk();
+        }
+        if (binPath.empty()) {
+            std::fprintf(stderr, "[bin] stalzoner.exe not found automatically; pass --bin <path_to_exe>.\n");
+            PauseIfOwnConsole();
+            return 2;
+        }
+        if (opts.verbose) {
+            std::printf("[bin] Analyzing offline PE: %s\n", binPath.c_str());
+        }
+        szd::NativeAnalysisReport nativeRep{};
+        if (!szd::NativeAnalyzer::AnalyzeOfflineFile(binPath, nativeRep, err, true)) {
+            std::fprintf(stderr, "[bin] native analysis failed: %s\n", err.c_str());
+            PauseIfOwnConsole();
+            return 3;
+        }
+        const int rc = ExecuteNativePipeline(opts, 0, nativeRep);
+        PauseIfOwnConsole();
+        return rc;
     }
 
     szd::ProcessReader proc;
@@ -762,13 +902,25 @@ int main(int argc, char** argv) {
 
     if (!attached) {
         std::fprintf(stderr, "[proc] attach failed: %s\n", err.c_str());
+        if (const std::string fallbackBin = szd::FindDefaultNativeBinaryOnDisk(); !fallbackBin.empty()) {
+            std::fprintf(stderr, "[hint] Native client found on disk: run with --bin \"%s\" for offline PE/Render/Protos analysis, or --dma for live memory.\n",
+                         fallbackBin.c_str());
+        }
         PauseIfOwnConsole();
         return 2;
     }
 
     std::printf("[proc] attached pid=%u path=%s\n", proc.Pid(), proc.ProcessPath().c_str());
+    const auto renderInfo = szd::DetectLiveEngineAndRender(proc);
+    std::printf("[detect] engine=%s (%s) | render=%s [%s] (conf=%d%%)\n",
+                renderInfo.engineName.c_str(),
+                renderInfo.engineEvidence.c_str(),
+                renderInfo.apiLabel.c_str(),
+                renderInfo.apiName.c_str(),
+                renderInfo.confidence);
+
     std::string jvmFullPath;
-    if (auto jvm = proc.FindModule("jvm.dll")) {
+    if (auto jvm = (!opts.forceNative ? proc.FindModule("jvm.dll") : std::nullopt)) {
         jvmFullPath = jvm->fullPath;
         std::printf("[proc] jvm.dll base=0x%llX size=0x%zX (.text=0x%llX..0x%llX .rdata=0x%llX..0x%llX)\n",
                     static_cast<unsigned long long>(jvm->base),
@@ -779,27 +931,48 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(jvm->rdataEnd));
     } else {
         const auto ntdllOpt = proc.FindModule("ntdll.dll");
-        if (!ntdllOpt.has_value()) {
-            std::fprintf(stderr, "[proc] jvm.dll not found and module enumeration failed (handle may be stripped by protection/EAC).\n");
-        } else {
-            std::uint16_t mz = 0;
-            if (!proc.ReadRaw(ntdllOpt->base, &mz, sizeof(mz)) || mz != IMAGE_DOS_SIGNATURE) {
-                std::fprintf(stderr, "[proc] jvm.dll not found and memory read failed (handle rights stripped by protection/EAC; use --dma from 2nd PC).\n");
-            } else {
-                std::fprintf(stderr, "[proc] jvm.dll not loaded in target process (native non-JVM build such as DX12 stalzoner.exe; sz_dumper requires the JVM client).\n");
+        std::uint16_t mz = 0;
+        const bool canReadMem = ntdllOpt.has_value() && proc.ReadRaw(ntdllOpt->base, &mz, sizeof(mz)) && mz == IMAGE_DOS_SIGNATURE;
+        if (!canReadMem) {
+            std::fflush(stdout);
+            if (!opts.useDma && !proc.ProcessPath().empty()) {
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(proc.ProcessPath(), ec)) {
+                    std::printf("[native] Live memory read blocked by protection/EAC (use --dma for live memory); "
+                                "analyzing '%s' on disk with live cmdline/render signals...\n",
+                                proc.ProcessPath().c_str());
+                    szd::NativeAnalysisReport nativeRep{};
+                    if (szd::NativeAnalyzer::AnalyzeDiskPeWithLiveRender(proc.ProcessPath(), renderInfo, nativeRep, err, true)) {
+                        const int rc = ExecuteNativePipeline(opts, proc.Pid(), nativeRep);
+                        PauseIfOwnConsole();
+                        return rc;
+                    }
+                    std::fprintf(stderr, "[native] disk fallback failed: %s\n", err.c_str());
+                    PauseIfOwnConsole();
+                    return 3;
+                }
             }
+            if (!ntdllOpt.has_value()) {
+                std::fprintf(stderr, "[proc] module enumeration failed (handle may be stripped by protection/EAC; use --dma or --bin).\n");
+            } else {
+                std::fprintf(stderr, "[proc] memory read failed (handle rights stripped by protection/EAC; use --dma from 2nd PC or --bin).\n");
+            }
+            PauseIfOwnConsole();
+            return 3;
         }
+        if (opts.verbose) {
+            std::printf("[native] jvm.dll absent -> switching automatically to Native Rust Client Analyzer...\n");
+        }
+        szd::NativeAnalysisReport nativeRep{};
+        if (!szd::NativeAnalyzer::AnalyzeLiveProcess(proc, nativeRep, err, true)) {
+            std::fprintf(stderr, "[native] analysis failed: %s\n", err.c_str());
+            PauseIfOwnConsole();
+            return 3;
+        }
+        const int rc = ExecuteNativePipeline(opts, proc.Pid(), nativeRep);
         PauseIfOwnConsole();
-        return 3;
+        return rc;
     }
-
-    opts.cachePath = ResolveExeRelative(opts.cachePath);
-    opts.outReportPath = ResolveExeRelative(opts.outReportPath);
-    opts.outTextPath = ResolveExeRelative(opts.outTextPath);
-    opts.outHppPath = ResolveExeRelative(opts.outHppPath);
-    opts.outStringsPath = ResolveExeRelative(opts.outStringsPath);
-    opts.dumpClassesDir = ResolveExeRelative(opts.dumpClassesDir);
-    opts.collectCachePath = ResolveExeRelative(opts.collectCachePath);
 
     szd::RemoteEmulator emu(proc);
     szd::JvmLayout layout{};

@@ -3,9 +3,24 @@
 
 #include <Windows.h>
 #include <array>
+#include <atomic>
 #include <cstdio>
 
 namespace szd {
+
+namespace {
+
+std::atomic<bool> g_watchStopRequested{ false };
+
+BOOL WINAPI WatchConsoleCtrlHandler(DWORD ctrlType) noexcept {
+    if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT || ctrlType == CTRL_CLOSE_EVENT) {
+        g_watchStopRequested.store(true, std::memory_order_relaxed);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+} // namespace
 
 void StalzoneResolver::PrintSummary(const StalzoneResolvedMap& map) const {
     std::printf("\n==================== STALZONE LIVE RESOLVED MAP ====================\n");
@@ -146,13 +161,15 @@ void StalzoneResolver::PrintSummary(const StalzoneResolvedMap& map) const {
 
 void StalzoneResolver::WatchLiveLoop(const StalzoneResolvedMap& map) const {
     std::printf("[WATCH] Live telemetry loop started (Ctrl+C to stop)...\n");
+    g_watchStopRequested.store(false, std::memory_order_relaxed);
+    SetConsoleCtrlHandler(WatchConsoleCtrlHandler, TRUE);
     const MatrixCandidate* viewMat = nullptr;
     for (const auto& m : map.staticMatrices) {
         if (m.role == "ViewMatrix") { viewMat = &m; break; }
     }
     if (viewMat == nullptr && !map.staticMatrices.empty()) viewMat = &map.staticMatrices.front();
 
-    while (true) {
+    while (!g_watchStopRequested.load(std::memory_order_relaxed)) {
         std::uintptr_t mcObj = 0;
         if (map.minecraftKlass != 0 && map.mcInstanceField.offset != 0) {
             const std::uintptr_t mirror = rt_.ReadMirrorVa(map.minecraftKlass);
@@ -204,6 +221,8 @@ void StalzoneResolver::WatchLiveLoop(const StalzoneResolvedMap& map) const {
         std::fflush(stdout);
         Sleep(250);
     }
+    SetConsoleCtrlHandler(WatchConsoleCtrlHandler, FALSE);
+    std::printf("\n[WATCH] Stopped cleanly.\n");
 }
 
 bool StalzoneResolver::WriteStringTableFile(const std::string& path, const StalzoneResolvedMap& map) const {

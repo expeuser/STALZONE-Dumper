@@ -143,20 +143,29 @@ bool ProcessReader::AttachByName(std::string_view processName, std::string& outE
         return false;
     }
 
-    std::uint32_t matchedPid = 0;
+    std::uint32_t firstFailedPid = 0;
+    std::string firstAttachErr;
     do {
         const std::string exeName = WideToUtf8(entry.szExeFile);
         if (EqualsIgnoreCaseAscii(exeName, processName)) {
-            matchedPid = entry.th32ProcessID;
-            break;
+            std::string tmpErr;
+            if (AttachByPid(entry.th32ProcessID, tmpErr)) {
+                outError.clear();
+                return true;
+            }
+            if (firstFailedPid == 0) {
+                firstFailedPid = entry.th32ProcessID;
+                firstAttachErr = tmpErr;
+            }
         }
     } while (Process32NextW(snap.Get(), &entry));
 
-    if (matchedPid == 0) {
+    if (firstFailedPid == 0) {
         outError = "Target process '" + std::string(processName) + "' is not running.";
         return false;
     }
-    return AttachByPid(matchedPid, outError);
+    outError = firstAttachErr;
+    return false;
 }
 
 bool ProcessReader::AttachAutoStalzone(std::string& outError) {
@@ -223,8 +232,7 @@ bool ProcessReader::AttachAutoStalzone(std::string& outError) {
     }
 
     std::uint32_t fallbackJvmPid = 0;
-    std::uint32_t matchedProcessWithoutJvmPid = 0;
-    std::string matchedProcessWithoutJvmName;
+    std::uint32_t fallbackNativeStalzonePid = 0;
     bool sawStalzoneCandidate = !diagnosticErr.empty();
     do {
         const std::string exeName = WideToUtf8(entry.szExeFile);
@@ -243,9 +251,11 @@ bool ProcessReader::AttachAutoStalzone(std::string& outError) {
                     return true;
                 }
                 if (fallbackJvmPid == 0) fallbackJvmPid = entry.th32ProcessID;
-            } else if (isStalzoneName && matchedProcessWithoutJvmPid == 0) {
-                matchedProcessWithoutJvmPid = entry.th32ProcessID;
-                matchedProcessWithoutJvmName = exeName;
+            } else if (isStalzoneName && fallbackNativeStalzonePid == 0) {
+                // Native non-JVM client (e.g. stalzoner.exe) without jvm.dll
+                if (FindModule("ntdll.dll").has_value()) {
+                    fallbackNativeStalzonePid = entry.th32ProcessID;
+                }
             }
             Detach();
         } else {
@@ -253,6 +263,9 @@ bool ProcessReader::AttachAutoStalzone(std::string& outError) {
         }
     } while (Process32NextW(snap.Get(), &entry));
 
+    if (fallbackNativeStalzonePid != 0) {
+        return AttachByPid(fallbackNativeStalzonePid, outError);
+    }
     if (!sawStalzoneCandidate && fallbackJvmPid != 0) {
         return AttachByPid(fallbackJvmPid, outError);
     }
@@ -261,14 +274,8 @@ bool ProcessReader::AttachAutoStalzone(std::string& outError) {
         outError = diagnosticErr;
         return false;
     }
-    if (matchedProcessWithoutJvmPid != 0) {
-        outError = "Found '" + matchedProcessWithoutJvmName + "' (PID=" +
-                   std::to_string(matchedProcessWithoutJvmPid) +
-                   "), but jvm.dll is not loaded yet (wait until game client finishes launching).";
-        return false;
-    }
 
-    outError = "Target process 'stalzonew.exe' / 'stalzone.exe' / 'stalzoner.exe' (with jvm.dll) is not running. Start the game first.";
+    outError = "Target process 'stalzonew.exe' / 'stalzone.exe' / 'stalzoner.exe' is not running. Start the game first.";
     return false;
 }
 
@@ -347,8 +354,13 @@ void ProcessReader::PrefetchRange(std::uintptr_t va, std::size_t size) const {
     if (mode_ != AccessMode::DmaFpga || !dma_ || !dma_->IsAttached() || size == 0 || !IsValidUserPtr(va)) {
         return;
     }
+    constexpr std::size_t kMaxPrefetchSpan = 2048ULL * 4096ULL;
+    const std::size_t clampedSize = (std::min)(size, kMaxPrefetchSpan);
+    const std::uintptr_t endAddr = (clampedSize - 1 > (0x00007FFFFFFFFFFFULL - va))
+        ? 0x00007FFFFFFFFFFFULL
+        : (va + clampedSize - 1);
     const std::uintptr_t firstPage = va & ~0xFFFULL;
-    const std::uintptr_t lastPage = (va + size - 1) & ~0xFFFULL;
+    const std::uintptr_t lastPage = endAddr & ~0xFFFULL;
     std::vector<std::uintptr_t> missing;
     for (std::uintptr_t p = firstPage; p <= lastPage; p += 0x1000ULL) {
         if (pageCache_.find(p) == pageCache_.end()) {
@@ -524,6 +536,117 @@ std::optional<RemoteModuleInfo> ProcessReader::FindModule(std::string_view modul
     } while (Module32NextW(snap.Get(), &me));
 
     return result;
+}
+
+std::vector<RemoteModuleInfo> ProcessReader::EnumerateModules() const {
+    if (mode_ == AccessMode::Custom) {
+        return custom_ ? custom_->EnumerateModules() : std::vector<RemoteModuleInfo>{};
+    }
+    if (mode_ == AccessMode::DmaFpga) {
+        return dma_ ? dma_->EnumerateModules() : std::vector<RemoteModuleInfo>{};
+    }
+    std::vector<RemoteModuleInfo> out;
+    if (!process_.IsValid()) {
+        return out;
+    }
+
+    UniqueHandle snap;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        snap.Reset(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid_));
+        if (snap.IsValid()) break;
+        if (GetLastError() != ERROR_BAD_LENGTH) break;
+        Sleep(5);
+    }
+    if (!snap.IsValid()) {
+        return out;
+    }
+
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    if (!Module32FirstW(snap.Get(), &me)) {
+        return out;
+    }
+    do {
+        RemoteModuleInfo info{};
+        info.name = WideToUtf8(me.szModule);
+        info.fullPath = WideToUtf8(me.szExePath);
+        info.base = reinterpret_cast<std::uintptr_t>(me.modBaseAddr);
+        info.imageSize = static_cast<std::size_t>(me.modBaseSize);
+        out.push_back(std::move(info));
+    } while (Module32NextW(snap.Get(), &me));
+    return out;
+}
+
+std::string ProcessReader::ReadCommandLine() const {
+    if (mode_ == AccessMode::Custom) {
+        return custom_ ? custom_->ReadCommandLine() : std::string{};
+    }
+    if (mode_ == AccessMode::DmaFpga) {
+        return dma_ ? dma_->ReadCommandLine() : std::string{};
+    }
+    if (!process_.IsValid()) {
+        return {};
+    }
+
+    struct UnicodeStr {
+        USHORT Length;
+        USHORT MaximumLength;
+        PWSTR Buffer;
+    };
+    using FnNtQueryInfoProc = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto fnQuery = ntdll != nullptr
+        ? reinterpret_cast<FnNtQueryInfoProc>(GetProcAddress(ntdll, "NtQueryInformationProcess"))
+        : nullptr;
+    if (fnQuery == nullptr) {
+        return {};
+    }
+
+    // ProcessCommandLineInformation = 60
+    ULONG needed = 0;
+    (void)fnQuery(process_.Get(), 60, nullptr, 0, &needed);
+    if (needed >= sizeof(UnicodeStr) && needed <= 65536) {
+        std::vector<std::uint8_t> buf(needed);
+        ULONG retLen = 0;
+        if (fnQuery(process_.Get(), 60, buf.data(), needed, &retLen) >= 0) {
+            UnicodeStr us{};
+            std::memcpy(&us, buf.data(), sizeof(us));
+            if (us.Buffer != nullptr && us.Length > 0 && (us.Length % 2) == 0) {
+                const auto* base = reinterpret_cast<const std::uint8_t*>(us.Buffer);
+                if (base >= buf.data() && base + us.Length <= buf.data() + buf.size()) {
+                    std::wstring ws(us.Length / 2, L'\0');
+                    std::memcpy(ws.data(), base, us.Length);
+                    return WideToUtf8(ws);
+                }
+            }
+        }
+    }
+
+    // Fallback via PEB.ProcessParameters -> CommandLine (ProcessBasicInformation = 0)
+    struct Pbi {
+        ULONG_PTR Reserved1;
+        ULONG_PTR PebBaseAddress;
+        ULONG_PTR Reserved2[2];
+        ULONG_PTR UniqueProcessId;
+        ULONG_PTR Reserved3;
+    } pbi{};
+    if (fnQuery(process_.Get(), 0, &pbi, sizeof(pbi), nullptr) < 0 || pbi.PebBaseAddress == 0) {
+        return {};
+    }
+    std::uintptr_t procParams = 0;
+    if (!ReadRaw(static_cast<std::uintptr_t>(pbi.PebBaseAddress) + 0x20, &procParams, sizeof(procParams)) ||
+        procParams == 0) {
+        return {};
+    }
+    UnicodeStr cmd{};
+    if (!ReadRaw(procParams + 0x70, &cmd, sizeof(cmd)) || cmd.Buffer == nullptr || cmd.Length == 0 || cmd.Length > 32768) {
+        return {};
+    }
+    std::wstring ws(cmd.Length / 2, L'\0');
+    if (!ReadRaw(reinterpret_cast<std::uintptr_t>(cmd.Buffer), ws.data(), cmd.Length)) {
+        return {};
+    }
+    return WideToUtf8(ws);
 }
 
 std::vector<MemoryRegionInfo> ProcessReader::QueryRegions(std::uintptr_t minVa, std::uintptr_t maxVa) const {

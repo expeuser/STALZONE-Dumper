@@ -49,6 +49,7 @@ public:
     [[nodiscard]] bool IsAttached() const noexcept;
     [[nodiscard]] std::uint32_t Pid() const noexcept;
     [[nodiscard]] std::string ProcessPath() const;
+    [[nodiscard]] std::string ReadCommandLine() const;
 
     [[nodiscard]] bool ReadRaw(std::uintptr_t va, void* outBuf, std::size_t size, bool noCache = true) const;
     // Fetches multiple 4 KB aligned pages in minimal USB3/PCIe scatter round-trips.
@@ -60,6 +61,7 @@ public:
     ) const;
 
     [[nodiscard]] std::optional<RemoteModuleInfo> FindModule(std::string_view moduleName) const;
+    [[nodiscard]] std::vector<RemoteModuleInfo> EnumerateModules() const;
     [[nodiscard]] std::vector<MemoryRegionInfo> QueryRegions(std::uintptr_t minVa, std::uintptr_t maxVa) const;
     [[nodiscard]] std::optional<MemoryRegionInfo> QueryRegionAt(std::uintptr_t va) const;
     [[nodiscard]] std::vector<std::uintptr_t> EnumerateThreadTebs() const;
